@@ -242,6 +242,7 @@
       probeExitIpSilent();
     } catch (err) {
       state.error = err.message || String(err);
+      loadStatus(false);
     } finally {
       state.busy = '';
       render();
@@ -329,6 +330,7 @@
       notifySlotsUpdated();
     } catch (err) {
       state.error = err.message || String(err);
+      loadStatus(false);
     } finally {
       state.busy = '';
       render();
@@ -342,12 +344,13 @@
     state.notice = '';
     render();
     try {
+      var isPro = Boolean(state.status && state.status.balance && state.status.balance.pro);
       var res = await apiFetch('/clean-rotate', {
         method: 'POST',
         body: {
           location: (state.status && state.status.location) || BEST_AVAILABLE,
           maxScore: (state.status && state.status.autoHealMaxScore) || 20,
-          maxAttempts: 6,
+          maxAttempts: isPro ? 6 : 3,
           requireResidential: true,
         },
       });
@@ -368,6 +371,8 @@
       var labelTxt = (p && p.label) || 'Unknown';
       if (res && res.passed) {
         state.notice = 'Clean residential IP found on attempt ' + tried + ' (' + scoreTxt + ' · ' + labelTxt + ')';
+      } else if (res && res.rateLimited) {
+        state.notice = 'Checked ' + tried + ' exit(s) before hitting URnetwork create rate limit (Free: 5/min — wait ~60s); kept active exit: ' + scoreTxt + ' · ' + labelTxt;
       } else {
         state.notice = 'Checked ' + tried + ' exits without hitting Risk <=' + ((res && res.maxScore) || 20) + '/100; active exit: ' + scoreTxt + ' · ' + labelTxt;
       }
@@ -376,6 +381,7 @@
       notifySlotsUpdated();
     } catch (err) {
       state.error = err.message || String(err);
+      loadStatus(false);
     } finally {
       state.busy = '';
       render();

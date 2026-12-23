@@ -39,6 +39,8 @@ MAX_FAVORITE_LOCATIONS = 12
 CLIENT_DESCRIPTION = "wb-urnetwork-proxy"
 MANAGED_SLOT_ID = "slot-urnetwork"
 MANAGED_SLOT_DEFAULT_NAME = "URnetwork Proxy"
+FREE_CREATE_WINDOW_S = 65.0
+FREE_CREATE_SOFT_LIMIT = 4
 
 BEST_AVAILABLE_LOCATION = {
     "key": "best_available",
@@ -129,10 +131,11 @@ def is_client_expired(client, skew_s=120.0):
 # ---------------------------------------------------------------------------
 
 class URnetworkAPIError(RuntimeError):
-    def __init__(self, message, status=0, client_limit=False):
+    def __init__(self, message, status=0, client_limit=False, rate_limit=False):
         super().__init__(message)
         self.status = status
         self.client_limit = bool(client_limit)
+        self.rate_limit = bool(rate_limit)
 
 
 def _api_base(override=None):
@@ -381,31 +384,59 @@ def provision_hosted_proxy(token, location, api_base=None, timeout=DEFAULT_API_T
     api_err = data.get("error") if isinstance(data, dict) else None
     err_msg = extract_error_message(data, "")
     err_low = err_msg.lower()
-    client_limit = (
+    rate_limit = (
+        "a minute" in err_low
+        or "per minute" in err_low
+        or "new proxies" in err_low
+        or "rate limit" in err_low
+        or "try again in" in err_low
+    )
+    client_limit = (not rate_limit) and (
         status == 402
         or (isinstance(api_err, dict) and bool(api_err.get("client_limit_exceeded") or api_err.get("upgrade_required")))
-        or ("client_limit" in err_low or "client limit" in err_low or "upgrade_required" in err_low or "upgrade required" in err_low)
+        or ("client_limit" in err_low or "client limit" in err_low or "active proxy" in err_low
+            or "upgrade_required" in err_low or "upgrade required" in err_low)
     )
     if status < 200 or status >= 300 or api_err:
         raise URnetworkAPIError(
             extract_error_message(data, "Failed to provision proxy (HTTP %s)" % status),
             status=status,
             client_limit=client_limit,
+            rate_limit=rate_limit,
         )
     pr = data.get("proxy_config_result") if isinstance(data, dict) else None
-    if not isinstance(pr, dict) or not pr.get("proxy_host") or (not pr.get("https_proxy_port") and not pr.get("http_proxy_port")):
+    if not isinstance(pr, dict):
         raise URnetworkAPIError("URnetwork returned an incomplete proxy configuration", status=status)
 
-    use_https = bool(pr.get("https_proxy_port") and pr.get("auth_token"))
-    host = ("%s.%s" % (pr["auth_token"], pr["proxy_host"])) if use_https else str(pr["proxy_host"])
-    port = int(pr["https_proxy_port"] if use_https else pr["http_proxy_port"])
-    scheme = "https" if use_https else "http"
+    https_url = str(pr.get("https_proxy_url") or "").strip()
+    if pr.get("proxy_host") and pr.get("https_proxy_port") and pr.get("auth_token"):
+        scheme = "https"
+        host = "%s.%s" % (pr["auth_token"], pr["proxy_host"])
+        port = int(pr["https_proxy_port"])
+        proxy_host = str(pr["proxy_host"])
+    elif https_url.lower().startswith("https://"):
+        parsed_u = urllib.parse.urlsplit(https_url)
+        scheme = "https"
+        host = str(parsed_u.hostname or "")
+        port = int(parsed_u.port or 443)
+        proxy_host = str(pr.get("proxy_host") or host)
+    elif pr.get("proxy_host") and pr.get("http_proxy_port"):
+        scheme = "http"
+        host = str(pr["proxy_host"])
+        port = int(pr["http_proxy_port"])
+        proxy_host = str(pr["proxy_host"])
+    else:
+        raise URnetworkAPIError("URnetwork returned an incomplete proxy configuration", status=status)
+
+    if not host or not port:
+        raise URnetworkAPIError("URnetwork returned an incomplete proxy configuration", status=status)
+
     return {
         "clientId": str(data.get("client_id") or pr.get("instance_id") or ""),
         "scheme": scheme,
         "host": host,
         "port": port,
-        "proxyHost": str(pr.get("proxy_host") or ""),
+        "proxyHost": proxy_host,
         "expirationTime": pr.get("expiration_time") or None,
         "keepaliveSeconds": int(pr.get("keepalive_seconds") or 0),
     }
@@ -443,16 +474,21 @@ def list_active_proxies(token, api_base=None, timeout=DEFAULT_API_TIMEOUT):
             return []
         clients = data.get("clients")
         if not isinstance(clients, list):
+            clients = data.get("proxy_clients")
+        if not isinstance(clients, list):
+            clients = data.get("proxies")
+        if not isinstance(clients, list):
             return []
         out = []
         for c in clients:
             if not isinstance(c, dict):
                 continue
-            cid = str(c.get("client_id") or "").strip()
+            inner = c.get("proxy_client") if isinstance(c.get("proxy_client"), dict) else c
+            cid = str(inner.get("client_id") or c.get("client_id") or "").strip()
             if cid:
                 out.append({
                     "clientId": cid,
-                    "description": str(c.get("description") or ""),
+                    "description": str(inner.get("description") or c.get("description") or ""),
                 })
         return out
     except Exception:
@@ -809,6 +845,7 @@ class URnetworkBridge:
         self._requests_direct = 0
         self._errors_502 = 0
         self._connected_since = None
+        self._last_error = ""
 
     def start(self):
         with self._lock:
@@ -877,6 +914,8 @@ class URnetworkBridge:
             changed = (bool(enabled) != prev_enabled) or (clean_up != prev_up)
             self._enabled = bool(enabled)
             self._upstream = clean_up if self._enabled else None
+            if changed:
+                self._last_error = ""
             if self._enabled and self._upstream:
                 if changed or self._connected_since is None:
                     self._connected_since = int(time.time() * 1000)
@@ -900,6 +939,7 @@ class URnetworkBridge:
             self._requests_proxied = 0
             self._requests_direct = 0
             self._errors_502 = 0
+            self._last_error = ""
         return self.status()
 
     def _rollover_day_locked(self):
@@ -929,6 +969,7 @@ class URnetworkBridge:
                 "url": self.url if running else "",
                 "enabled": self._enabled,
                 "hasUpstream": bool(self._upstream),
+                "lastError": self._last_error or None,
                 "stats": {
                     "bytesDown": self._bytes_down,
                     "bytesUp": self._bytes_up,
@@ -966,7 +1007,7 @@ class URnetworkBridge:
             )
             t.start()
 
-    def _dial_upstream(self, upstream, timeout=15.0):
+    def _dial_upstream(self, upstream, timeout=12.0):
         raw = socket.create_connection((upstream["host"], int(upstream["port"])), timeout=timeout)
         if upstream.get("scheme") == "https":
             ctx = ssl.create_default_context()
@@ -1021,10 +1062,11 @@ class URnetworkBridge:
             except Exception:
                 pass
             finally:
-                try:
-                    dst.shutdown(socket.SHUT_WR)
-                except Exception:
-                    pass
+                if not isinstance(dst, ssl.SSLSocket):
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except Exception:
+                        pass
 
         rev = threading.Thread(target=pump, args=(remote_sock, client_sock, False), daemon=True)
         rev.start()
@@ -1045,7 +1087,7 @@ class URnetworkBridge:
     def _handle_client(self, client_sock):
         remote_sock = None
         try:
-            client_sock.settimeout(15.0)
+            client_sock.settimeout(25.0)
             head_bytes, leftover = _read_http_head(client_sock)
             head_text = head_bytes.decode("latin1")
             lines = head_text.split("\r\n")
@@ -1072,27 +1114,37 @@ class URnetworkBridge:
                     if not upstream:
                         with self._lock:
                             self._errors_502 += 1
+                            self._last_error = "URnetwork fail-closed: no active upstream client"
                         self._send_error(client_sock, 502, "Bad Gateway (URnetwork fail-closed: no upstream)")
                         return
                     try:
-                        remote_sock = self._dial_upstream(upstream, timeout=15.0)
-                        c_req = ("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n" % (t_host, t_port, t_host, t_port)).encode("ascii")
+                        remote_sock = self._dial_upstream(upstream, timeout=10.0)
+                        auth_host = ("[%s]:%d" % (t_host, t_port)) if ":" in t_host else ("%s:%d" % (t_host, t_port))
+                        c_req = (
+                            "CONNECT %s HTTP/1.1\r\n"
+                            "Host: %s\r\n"
+                            "Proxy-Connection: Keep-Alive\r\n\r\n" % (auth_host, auth_host)
+                        ).encode("ascii")
                         remote_sock.sendall(c_req)
                         up_head, up_leftover = _read_http_head(remote_sock, max_bytes=16384)
                         up_first = up_head.decode("latin1").split("\r\n", 1)[0]
                         up_parts = up_first.split()
                         up_code = int(up_parts[1]) if len(up_parts) >= 2 and up_parts[1].isdigit() else 0
                         if up_code != 200:
-                            raise OSError("Upstream CONNECT failed with HTTP %s" % up_code)
-                    except Exception:
+                            raise OSError("Upstream CONNECT failed with HTTP %s (%s)" % (up_code, up_first))
+                    except Exception as exc:
                         _safe_shutdown_close(remote_sock)
                         remote_sock = None
+                        err_text = str(exc) or type(exc).__name__
                         with self._lock:
                             self._errors_502 += 1
+                            self._last_error = err_text
+                        self._log("[urnetwork-bridge] CONNECT %s:%d failed: %s" % (t_host, t_port, err_text))
                         self._send_error(client_sock, 502, "Bad Gateway (URnetwork upstream unavailable)")
                         return
                     with self._lock:
                         self._requests_proxied += 1
+                        self._last_error = ""
                     client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     if leftover:
                         remote_sock.sendall(leftover)
@@ -1105,7 +1157,7 @@ class URnetworkBridge:
                     return
                 else:
                     try:
-                        remote_sock = socket.create_connection((t_host, t_port), timeout=15.0)
+                        remote_sock = socket.create_connection((t_host, t_port), timeout=10.0)
                     except Exception:
                         with self._lock:
                             self._errors_502 += 1
@@ -1135,25 +1187,30 @@ class URnetworkBridge:
                 if not upstream:
                     with self._lock:
                         self._errors_502 += 1
+                        self._last_error = "URnetwork fail-closed: no active upstream client"
                     self._send_error(client_sock, 502, "Bad Gateway (URnetwork fail-closed: no upstream)")
                     return
                 try:
-                    remote_sock = self._dial_upstream(upstream, timeout=15.0)
+                    remote_sock = self._dial_upstream(upstream, timeout=10.0)
                     out_head = ("%s %s %s\r\n%s\r\n\r\n" % (method, target, version, "\r\n".join(filtered))).encode("latin1")
                     remote_sock.sendall(out_head)
                     self._add_traffic(up_bytes=len(out_head))
                     if leftover:
                         remote_sock.sendall(leftover)
                         self._add_traffic(up_bytes=len(leftover))
-                except Exception:
+                except Exception as exc:
                     _safe_shutdown_close(remote_sock)
                     remote_sock = None
+                    err_text = str(exc) or type(exc).__name__
                     with self._lock:
                         self._errors_502 += 1
+                        self._last_error = err_text
+                    self._log("[urnetwork-bridge] HTTP %s failed: %s" % (target, err_text))
                     self._send_error(client_sock, 502, "Bad Gateway (URnetwork upstream unavailable)")
                     return
                 with self._lock:
                     self._requests_proxied += 1
+                    self._last_error = ""
                 self._relay(client_sock, remote_sock, proxied=True)
                 remote_sock = None
                 return
@@ -1250,6 +1307,7 @@ class URnetworkManager:
         self._state = self._default_state()
         self._locations_cache = {"fetchedAt": 0.0, "items": []}
         self._balance_cache = {"fetchedAt": 0.0, "value": None}
+        self._create_timestamps = []
         self._loaded = False
 
     def _default_state(self):
@@ -1475,6 +1533,7 @@ class URnetworkManager:
                 "available": bool(bridge_info.get("available")),
                 "enabled": bool(bridge_info.get("enabled")),
                 "hasUpstream": bool(bridge_info.get("hasUpstream")),
+                "lastError": bridge_info.get("lastError"),
                 "stats": bridge_info.get("stats"),
                 "error": None if bridge_info.get("available") else bridge_info.get("error"),
             },
@@ -1553,28 +1612,91 @@ class URnetworkManager:
         out["resetOk"] = bool(info.get("ok"))
         return out
 
+    def _clear_broken_client_locked(self):
+        """Clear a deleted/dead activeClient so state & bridge never target a removed proxy."""
+        self._state["activeClient"] = None
+        self._state["enabled"] = False
+        self._save_state()
+        self._push_state_to_bridge()
+        self._sync_managed_slot(create_if_missing=False)
+
+    def _recent_create_count(self):
+        now = time.monotonic()
+        cutoff = now - FREE_CREATE_WINDOW_S
+        self._create_timestamps = [t for t in self._create_timestamps if t >= cutoff]
+        return len(self._create_timestamps)
+
+    def _record_create_attempt(self):
+        now = time.monotonic()
+        cutoff = now - FREE_CREATE_WINDOW_S
+        self._create_timestamps = [t for t in self._create_timestamps if t >= cutoff]
+        self._create_timestamps.append(now)
+
     def _provision_fresh_exit_locked(self, target_location):
         token = self._auth.get("token")
         previous = self._state.get("activeClient")
         released_prev = False
+        is_pro = bool((self._balance_cache.get("value") or {}).get("pro"))
+        has_live_previous = (
+            isinstance(previous, dict)
+            and bool(previous.get("clientId"))
+            and not is_client_expired(previous)
+        )
+
+        # Protect a live working proxy on Free plan before releasing it when we are
+        # already approaching URnetwork's 5 new proxies / minute hard rate limit.
+        if not is_pro and has_live_previous and self._recent_create_count() >= FREE_CREATE_SOFT_LIMIT:
+            raise URnetworkAPIError(
+                "Approaching URnetwork Free plan rate limit (5 new proxies/min); "
+                "kept your current active proxy. Wait ~60s and try again.",
+                status=429,
+                rate_limit=True,
+            )
+
+        # URnetwork counts refused create attempts against the Free plan's 5/minute create
+        # rate limit. On Free (1 active proxy cap), releasing the previous client first uses
+        # 1 create attempt per rotation instead of 2.
+        if not is_pro and isinstance(previous, dict) and previous.get("clientId"):
+            remove_hosted_client(token, previous["clientId"], api_base=self._api_base)
+            released_prev = True
+
         try:
+            self._record_create_attempt()
             next_client = provision_hosted_proxy(token, target_location, api_base=self._api_base)
         except URnetworkAPIError as exc:
+            if exc.rate_limit:
+                if released_prev:
+                    self._clear_broken_client_locked()
+                raise
             if exc.client_limit:
-                if isinstance(previous, dict) and previous.get("clientId"):
-                    remove_hosted_client(token, previous["clientId"], api_base=self._api_base)
-                    released_prev = True
-                    next_client = provision_hosted_proxy(token, target_location, api_base=self._api_base)
-                else:
-                    active = list_active_proxies(token, api_base=self._api_base)
-                    orphaned = [c for c in active if c.get("description") in (CLIENT_DESCRIPTION, "dsh-urnetwork-proxy")]
-                    if orphaned:
-                        for item in orphaned:
-                            remove_hosted_client(token, item["clientId"], api_base=self._api_base)
+                try:
+                    if not released_prev and isinstance(previous, dict) and previous.get("clientId"):
+                        remove_hosted_client(token, previous["clientId"], api_base=self._api_base)
+                        released_prev = True
+                        self._record_create_attempt()
                         next_client = provision_hosted_proxy(token, target_location, api_base=self._api_base)
                     else:
-                        raise
+                        active = list_active_proxies(token, api_base=self._api_base)
+                        orphaned = [c for c in active if c.get("description") in (CLIENT_DESCRIPTION, "dsh-urnetwork-proxy")]
+                        if orphaned:
+                            for item in orphaned:
+                                remove_hosted_client(token, item["clientId"], api_base=self._api_base)
+                            self._record_create_attempt()
+                            next_client = provision_hosted_proxy(token, target_location, api_base=self._api_base)
+                        elif released_prev:
+                            # Give URnetwork a brief moment for remove-client propagation and retry once.
+                            time.sleep(0.5)
+                            self._record_create_attempt()
+                            next_client = provision_hosted_proxy(token, target_location, api_base=self._api_base)
+                        else:
+                            raise
+                except Exception:
+                    if released_prev:
+                        self._clear_broken_client_locked()
+                    raise
             else:
+                if released_prev:
+                    self._clear_broken_client_locked()
                 raise
 
         self._state["enabled"] = True
@@ -1651,6 +1773,7 @@ class URnetworkManager:
                 self._auth = {"token": "", "tokenType": "", "networkName": ""}
                 self._locations_cache = {"fetchedAt": 0.0, "items": []}
                 self._balance_cache = {"fetchedAt": 0.0, "value": None}
+                self._create_timestamps = []
                 bridge_info = self._push_state_to_bridge()
                 self._sync_managed_slot(create_if_missing=False)
                 for path in (self._auth_file, self._state_file):
@@ -1674,24 +1797,41 @@ class URnetworkManager:
             score_limit = max(5, min(50, int(round(max_score))))
         else:
             score_limit = int(self._state.get("autoHealMaxScore") or 20)
+        is_pro = bool((self._balance_cache.get("value") or {}).get("pro"))
+        max_cap = 10 if is_pro else 4
+        default_attempts = 6 if is_pro else 3
         if isinstance(max_attempts, (int, float)) and not isinstance(max_attempts, bool):
-            attempts_limit = max(1, min(10, int(round(max_attempts))))
+            attempts_limit = max(1, min(max_cap, int(round(max_attempts))))
         else:
-            attempts_limit = 6
+            attempts_limit = default_attempts
         req_res = bool(require_residential)
 
         bridge_url = self._ensure_bridge_started()
         attempts = []
-        last_bridge = None
+        last_bridge = self.bridge.status()
         last_rep = None
         passed = False
+        rate_limited = False
+        rate_limit_error = ""
 
         for i in range(1, attempts_limit + 1):
-            last_bridge = self._provision_fresh_exit_locked(target_location)
+            try:
+                last_bridge = self._provision_fresh_exit_locked(target_location)
+            except URnetworkAPIError as exc:
+                if exc.rate_limit:
+                    rate_limited = True
+                    rate_limit_error = str(exc)
+                    if i == 1 and not self._state.get("activeClient"):
+                        raise
+                    break
+                if i > 1 and self._state.get("activeClient"):
+                    rate_limit_error = str(exc)
+                    break
+                raise
             rep = None
             probe_err = ""
             try:
-                rep = probe_exit_reputation_via_bridge(bridge_url, timeout=10.0)
+                rep = probe_exit_reputation_via_bridge(bridge_url, timeout=12.0)
             except Exception as exc:
                 probe_err = str(exc)
             ok_gate = rep is not None and meets_purity_gate(rep, max_score=score_limit, require_residential=req_res)
@@ -1722,6 +1862,7 @@ class URnetworkManager:
             "location": target_location.get("name") or target_location.get("key"),
             "maxScore": score_limit,
             "passed": passed,
+            "rateLimited": rate_limited,
             "attempts": attempts,
         }
         if last_rep:
@@ -1730,15 +1871,19 @@ class URnetworkManager:
         if last_rep:
             self._sync_managed_slot(rep_info=last_rep, create_if_missing=True)
         balance = self._get_balance(force_refresh=True)
-        return {
+        res = {
             "ok": True,
             "passed": passed,
+            "rateLimited": rate_limited,
             "maxScore": score_limit,
             "requireResidential": req_res,
             "attempts": attempts,
             "exitIp": last_rep,
             "status": self._public_status(last_bridge, balance),
         }
+        if rate_limit_error:
+            res["rateLimitError"] = rate_limit_error
+        return res
 
     def clean_rotate(self, location=None, max_score=None, max_attempts=6, require_residential=True):
         self._load_once()
@@ -1775,7 +1920,13 @@ class URnetworkManager:
     def check_ip(self):
         self._load_once()
         bridge_url = self._ensure_bridge_started()
-        info = probe_exit_reputation_via_bridge(bridge_url, timeout=12.0)
+        try:
+            info = probe_exit_reputation_via_bridge(bridge_url, timeout=15.0)
+        except Exception as exc:
+            detail = self.bridge.status().get("lastError") if self._state.get("enabled") else ""
+            if detail and detail not in str(exc):
+                raise RuntimeError("%s [%s]" % (exc, detail)) from exc
+            raise
         self._state["lastReputation"] = dict(info, checkedAt=_now_iso())
         try:
             self._save_state()

@@ -199,6 +199,7 @@ api_state = {
     "provision_calls": 0,
     "removed_ids": [],
     "simulate_limit_once": False,
+    "simulate_rate_limit": False,
     "active_clients": [],
 }
 
@@ -240,9 +241,17 @@ class _MockUrnetworkAPI(http.server.BaseHTTPRequestHandler):
             return self._send(200, {"api_key": "urn_persistent_key_123"})
         if self.path == "/network/auth-client":
             api_state["provision_calls"] += 1
+            if api_state["simulate_rate_limit"]:
+                return self._send(200, {
+                    "error": {
+                        "client_limit_exceeded": True,
+                        "upgrade_required": True,
+                        "message": "Your plan allows 5 new proxies a minute. Try again in a minute, or upgrade to UR Pro for more.",
+                    }
+                })
             if api_state["simulate_limit_once"]:
                 api_state["simulate_limit_once"] = False
-                return self._send(402, {"error": {"client_limit_exceeded": True, "message": "Free plan limit reached"}})
+                return self._send(402, {"error": {"client_limit_exceeded": True, "message": "Your plan's limit of 1 active proxy is reached."}})
             cid = "cid-%d" % api_state["provision_calls"]
             api_state["active_clients"].append({"client_id": cid, "description": U.CLIENT_DESCRIPTION})
             return self._send(200, {
@@ -359,11 +368,67 @@ try:
     check("Re-enabling same location reuses cached Free-plan client",
           st_reuse["enabled"] is True and api_state["provision_calls"] == 1 and acct_bound.proxy == mgr.bridge.url)
 
-    # Rotate IP with simulated 402 client limit -> cleans up previous client & retries
-    api_state["simulate_limit_once"] = True
+    # Free-plan Rotate IP removes previous client FIRST -> only 1 create call (not 2!)
     st_rot = mgr.connect(location=de_loc, force_new=True)
-    check("Free-plan 402 client limit auto-removes previous client and provisions fresh exit",
-          st_rot["enabled"] is True and "cid-1" in api_state["removed_ids"] and api_state["provision_calls"] == 3)
+    check("Free-plan rotation removes previous client first using only 1 create call",
+          st_rot["enabled"] is True and "cid-1" in api_state["removed_ids"] and api_state["provision_calls"] == 2)
+
+    # Simulate URnetwork 5/min create rate limit after removing previous -> clears stale client cleanly
+    api_state["simulate_rate_limit"] = True
+    rate_err = None
+    try:
+        mgr.connect(location=de_loc, force_new=True)
+    except U.URnetworkAPIError as exc:
+        rate_err = exc
+    api_state["simulate_rate_limit"] = False
+    check("Create rate limit sets rate_limit=True and does not confuse with client_limit",
+          rate_err is not None and rate_err.rate_limit is True and rate_err.client_limit is False)
+    check("Failed reprovision after deleting previous clears stale activeClient & disables slot",
+          mgr.get_status()["enabled"] is False
+          and mgr.get_status()["activeClient"] is None
+          and not wb_settings.find_proxy_slot(accounts_dir, U.MANAGED_SLOT_ID)["enabled"])
+
+    # Re-connect cleanly (4th create within 65s window)
+    st_back = mgr.connect(location=de_loc, force_new=False)
+    check("Re-connect after cleared state provisions fresh client cleanly",
+          st_back["enabled"] is True and st_back["bridge"]["hasUpstream"] is True)
+
+    # Local 65s Free-plan rate guard must protect the live proxy before deleting it
+    removed_before_guard = list(api_state["removed_ids"])
+    guard_err = None
+    try:
+        mgr.connect(location=de_loc, force_new=True)
+    except U.URnetworkAPIError as exc:
+        guard_err = exc
+    check("Local 65s Free-plan guard blocks 5th create with HTTP 429 rate_limit=True",
+          guard_err is not None and guard_err.rate_limit is True and guard_err.status == 429)
+    check("Local 65s Free-plan guard preserves active working proxy without deleting it",
+          api_state["removed_ids"] == removed_before_guard
+          and mgr.get_status()["enabled"] is True
+          and mgr.get_status()["activeClient"] is not None)
+
+    # Simulate window expiry (>65s), then test clean_rotate stopping gracefully on server-side rate limit
+    mgr._create_timestamps.clear()
+    orig_probe = U.probe_exit_reputation_via_bridge
+    probe_calls = [0]
+    def _fake_probe(bridge_url, timeout=12.0):
+        probe_calls[0] += 1
+        if probe_calls[0] >= 1:
+            api_state["simulate_rate_limit"] = True
+        return {
+            "ip": "2.58.84.163", "country": "Italy", "countryCode": "IT",
+            "city": "Milan", "org": "AS12345 Host", "fraudScore": 50,
+            "isResidential": False, "purity": U.classify_ip_purity({"fraudScore": 50, "isResidential": False}),
+            "latencyMs": 42, "source": "ippure",
+        }
+    U.probe_exit_reputation_via_bridge = _fake_probe
+    try:
+        cr = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
+    finally:
+        U.probe_exit_reputation_via_bridge = orig_probe
+        api_state["simulate_rate_limit"] = False
+    check("clean_rotate handles rate limit gracefully without crashing with 502",
+          cr["ok"] is True and cr["rateLimited"] is True and len(cr["attempts"]) == 1)
 
     # Favorites & Auto-Heal toggle
     st_fav = mgr.toggle_favorite(de_loc)

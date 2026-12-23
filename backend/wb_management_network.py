@@ -64,7 +64,12 @@ def urnetwork_get(app, handler, path, query):
             return handler._json(200, mgr.check_ip())
         return handler._json(404, {"ok": False, "error": "not found"})
     except wb_urnetwork.URnetworkAPIError as exc:
-        code = exc.status if exc.status in (400, 401, 403, 404) else 502
+        if exc.rate_limit:
+            code = 429
+        elif exc.status in (400, 401, 403, 404, 429):
+            code = exc.status
+        else:
+            code = 502
         return handler._json(code, {"ok": False, "error": str(exc)})
     except Exception as exc:
         return handler._json(502, {"ok": False, "error": str(exc)})
@@ -116,7 +121,9 @@ def urnetwork_post(app, handler, path, payload):
     except wb_urnetwork.URnetworkAPIError as exc:
         if path == "/proxy/urnetwork/auth":
             code = 400
-        elif exc.status in (400, 401, 403, 404):
+        elif exc.rate_limit:
+            code = 429
+        elif exc.status in (400, 401, 403, 404, 429):
             code = exc.status
         else:
             code = 502
