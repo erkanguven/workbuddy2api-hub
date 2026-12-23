@@ -29,7 +29,7 @@ def check(label, cond, extra=""):
         print("  [FAIL] " + label + ("  " + str(extra) if extra else ""))
 
 
-check("default is Simplified Chinese", S.ui_language(_ACCOUNTS) == "zh")
+check("default is English", S.ui_language(_ACCOUNTS) == "en")
 check("set returns the stored value", S.set_ui_language(_ACCOUNTS, "zh-Hant") == "zh-Hant")
 check("read back Traditional Chinese", S.ui_language(_ACCOUNTS) == "zh-Hant")
 check("set English", S.set_ui_language(_ACCOUNTS, "en") == "en")

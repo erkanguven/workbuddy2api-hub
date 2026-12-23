@@ -84,12 +84,12 @@ function check(ok, msg) {
   checks += 1;
 }
 
-// 1. 預設簡中；按鈕提示下一個語言。
+// 1. 預設為 English；按鈕提示下一個語言。
 const zh = makeHarness();
-check(zh.win.WB_I18N.current() === 'zh', '預設語言應為 zh');
-check(zh.htmlEl.getAttribute('lang') === 'zh-CN', '預設 html lang 應為 zh-CN');
-check(zh.label.textContent === '繁', '簡中時按鈕應提示「繁」');
-check(zh.btn.title.includes('简体中文'), '簡中時 title 應提到簡體中文');
+check(zh.win.WB_I18N.current() === 'en', '預設語言應為 en');
+check(zh.htmlEl.getAttribute('lang') === 'en', '預設 html lang 應為 en');
+check(zh.label.textContent === '简', 'en 時按鈕應提示「简」');
+check(zh.btn.title.includes('English'), 'en 時 title 應提到 English');
 
 // 2. 台灣用語轉換。
 const terms = [

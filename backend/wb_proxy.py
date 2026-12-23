@@ -117,6 +117,7 @@ import wb_image_format
 import wb_webprompts
 import wb_tiers
 import wb_upstream_pool
+import wb_urnetwork
 import wb_webtools
 import wb_identity
 import wb_model_fallback
@@ -749,7 +750,29 @@ def _bootstrap_runtime(args):
     )
     if not managed:
         UPDATES.start()
+    ensure_urnetwork()
+    if not managed and URNETWORK is not None:
+        URNETWORK.start()
     return api_key_generated
+
+
+URNETWORK = None
+
+
+def _on_urnetwork_slot_change(saved_slots):
+    if POOL is not None:
+        POOL.apply_proxy_slots(saved_slots)
+
+
+def ensure_urnetwork():
+    global URNETWORK
+    if URNETWORK is None:
+        URNETWORK = wb_urnetwork.URnetworkManager(
+            accounts_dir=ACCOUNTS_DIR,
+            on_slot_change=_on_urnetwork_slot_change,
+            log=lambda msg: add_log_entry(msg, tag="urnetwork"),
+        )
+    return URNETWORK
 
 
 class GatewayServer(ThreadingHTTPServer):
@@ -771,7 +794,7 @@ class GatewayServer(ThreadingHTTPServer):
                 and _GATEWAY_MANAGER is not None and _GATEWAY_MANAGER.listener is self
                 and _GATEWAY_MANAGER.state == "running" and _HYBRID_CONTROL is not None
                 and _HYBRID_CONTROL.managed_panel):
-            self._background = tuple(job for job in (SCHEDULER, CREDITS_REFRESHER, PRICING, CREDIT_AUTO_SYNC)
+            self._background = tuple(job for job in (SCHEDULER, CREDITS_REFRESHER, PRICING, CREDIT_AUTO_SYNC, URNETWORK)
                                      if job is not None)
             try:
                 for job in self._background:
@@ -816,7 +839,7 @@ def _serve_forever(args):
 
 def _stop_wizard_writers():
     """Quiesce auxiliary writers before the launcher takes the data directories."""
-    jobs = [job for job in (SCHEDULER, CREDITS_REFRESHER, CREDIT_AUTO_SYNC, PRICING, UPDATES)
+    jobs = [job for job in (SCHEDULER, CREDITS_REFRESHER, CREDIT_AUTO_SYNC, PRICING, UPDATES, URNETWORK)
             if job is not None]
     for job in jobs:
         job.stop()
@@ -890,6 +913,11 @@ def _serve_forever_python(args):
             server.server_close()
             _stop_wizard_writers()
         else:
+            if URNETWORK is not None:
+                try:
+                    URNETWORK.stop()
+                except Exception:
+                    pass
             try:
                 server.server_close()
             except Exception:

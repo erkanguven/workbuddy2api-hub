@@ -222,6 +222,12 @@ class GatewayDispatch:
                     401, "panel password required", "invalid_request_error"
                 )
             return self._json(200, {"slots": app.proxy_slots_view()})
+        if path.startswith("/proxy/urnetwork/"):
+            if not self._panel_ok():
+                return self._error(
+                    401, "panel password required", "invalid_request_error"
+                )
+            return self._handle_urnetwork_get(path, query)
         if path == "/logs":
             return self._get_logs(query)
         if path == "/logs/export":

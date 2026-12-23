@@ -11,10 +11,125 @@ import time
 import wb_codearts
 import wb_raccoon
 import wb_settings
+import wb_urnetwork
+
+
+def _urnetwork_manager(app):
+    mgr = getattr(app, "URNETWORK", None)
+    if mgr is None:
+        mgr = app.ensure_urnetwork()
+    return mgr
+
+
+def _urnetwork_bound_count(app):
+    count = 0
+    if getattr(app, "POOL", None):
+        for account in app.POOL.accounts:
+            if account.proxy_slot == wb_urnetwork.MANAGED_SLOT_ID and account.enabled:
+                count += 1
+    try:
+        for account in wb_codearts.pool_for(app.ACCOUNTS_DIR).accounts:
+            if account.proxy_slot == wb_urnetwork.MANAGED_SLOT_ID and not account.disabled:
+                count += 1
+    except Exception:
+        pass
+    try:
+        for account in wb_raccoon.pool_for(app.ACCOUNTS_DIR).accounts:
+            if account.proxy_slot == wb_urnetwork.MANAGED_SLOT_ID and not account.disabled:
+                count += 1
+    except Exception:
+        pass
+    return count
+
+
+def _attach_slot_meta(app, data):
+    if isinstance(data, dict):
+        if "slotId" in data:
+            data["slotBound"] = _urnetwork_bound_count(app)
+        if isinstance(data.get("status"), dict) and "slotId" in data["status"]:
+            data["status"]["slotBound"] = _urnetwork_bound_count(app)
+    return data
+
+
+def urnetwork_get(app, handler, path, query):
+    """URnetwork proxy GET endpoints (panel-authenticated)."""
+    mgr = _urnetwork_manager(app)
+    refresh = (query.get("refresh") or [""])[0] == "1"
+    try:
+        if path == "/proxy/urnetwork/status":
+            return handler._json(200, _attach_slot_meta(app, mgr.get_status(refresh=refresh)))
+        if path == "/proxy/urnetwork/locations":
+            return handler._json(200, mgr.get_locations(refresh=refresh))
+        if path == "/proxy/urnetwork/ip":
+            return handler._json(200, mgr.check_ip())
+        return handler._json(404, {"ok": False, "error": "not found"})
+    except wb_urnetwork.URnetworkAPIError as exc:
+        code = exc.status if exc.status in (400, 401, 403, 404) else 502
+        return handler._json(code, {"ok": False, "error": str(exc)})
+    except Exception as exc:
+        return handler._json(502, {"ok": False, "error": str(exc)})
+
+
+def urnetwork_post(app, handler, path, payload):
+    """URnetwork proxy POST endpoints (panel-authenticated)."""
+    mgr = _urnetwork_manager(app)
+    try:
+        if path == "/proxy/urnetwork/auth":
+            res = mgr.authenticate(
+                api_key=payload.get("apiKey") or "",
+                auth_code=payload.get("authCode") or "",
+            )
+            return handler._json(200, _attach_slot_meta(app, res))
+        if path == "/proxy/urnetwork/connect":
+            res = mgr.connect(
+                location=payload.get("location"),
+                force_new=bool(payload.get("forceNew")),
+            )
+            return handler._json(200, _attach_slot_meta(app, res))
+        if path == "/proxy/urnetwork/disconnect":
+            res = mgr.disconnect()
+            return handler._json(200, _attach_slot_meta(app, res))
+        if path == "/proxy/urnetwork/logout":
+            res = mgr.logout()
+            return handler._json(200, _attach_slot_meta(app, res))
+        if path == "/proxy/urnetwork/favorites":
+            res = mgr.toggle_favorite(payload.get("location"))
+            return handler._json(200, _attach_slot_meta(app, res))
+        if path == "/proxy/urnetwork/stats/reset":
+            res = mgr.reset_stats()
+            return handler._json(200, _attach_slot_meta(app, res))
+        if path == "/proxy/urnetwork/clean-rotate":
+            res = mgr.clean_rotate(
+                location=payload.get("location"),
+                max_score=payload.get("maxScore"),
+                max_attempts=payload.get("maxAttempts", 6),
+                require_residential=payload.get("requireResidential", True) is not False,
+            )
+            return handler._json(200, _attach_slot_meta(app, res))
+        if path == "/proxy/urnetwork/auto-heal":
+            res = mgr.set_auto_heal(
+                enabled=bool(payload.get("enabled")),
+                max_score=payload.get("maxScore"),
+            )
+            return handler._json(200, _attach_slot_meta(app, res))
+        return handler._json(404, {"ok": False, "error": "not found"})
+    except wb_urnetwork.URnetworkAPIError as exc:
+        if path == "/proxy/urnetwork/auth":
+            code = 400
+        elif exc.status in (400, 401, 403, 404):
+            code = exc.status
+        else:
+            code = 502
+        return handler._json(code, {"ok": False, "error": str(exc)})
+    except Exception as exc:
+        code = 400 if path in ("/proxy/urnetwork/auth", "/proxy/urnetwork/favorites", "/proxy/urnetwork/auto-heal") else 502
+        return handler._json(code, {"ok": False, "error": str(exc)})
 
 
 def proxy_slots(app, handler, path, payload):
     """Proxy-slot management (panel-authenticated)."""
+    if path.startswith("/proxy/urnetwork/"):
+        return urnetwork_post(app, handler, path, payload)
     if path == "/proxy/slots":
         return handler._json(200, {"slots": app.proxy_slots_view()})
     if path == "/proxy/slots/save":

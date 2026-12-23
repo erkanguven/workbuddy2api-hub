@@ -43,12 +43,12 @@ const NAV = [
 ];
 const navButtons = [...html.matchAll(/<button class="main-nav-btn[^"]*" id="(btnNav\w+)"[^>]*>/g)].map(m => m[1]);
 const EXPECTED = ['btnNavGateway', 'btnNavAccounts', 'btnNavApi', 'btnNavTasks', 'btnNavMedia', 'btnNavAnalytics',
-                  'btnNavLogs', 'btnNavAgents', 'btnNavSettings'];
+                  'btnNavLogs', 'btnNavUrnetwork', 'btnNavAgents', 'btnNavSettings'];
 check(JSON.stringify(navButtons) === JSON.stringify(EXPECTED),
   '左侧菜单主导航顺序或入口不符合预期，实得 ' + navButtons.join(','));
 
 // 每个按钮仍指向原来的页面。
-  ['gateway', 'accounts', 'tasks', 'media', 'analytics', 'agents', 'api', 'settings', 'logs'].forEach(key => {
+  ['gateway', 'accounts', 'tasks', 'media', 'analytics', 'urnetwork', 'agents', 'api', 'settings', 'logs'].forEach(key => {
   const id = 'btnNav' + key.charAt(0).toUpperCase() + key.slice(1);
   check(new RegExp('id="' + id + '"[^>]*onclick="switchMainTab\\(\'' + key + '\'\\)"').test(html),
     id + ' 应当仍然切到 ' + key + ' 页');
@@ -123,12 +123,13 @@ const mainTabs = html.match(/const MAIN_TABS = \[([^\]]*)\];/);
 const names = s => s.split(',').map(x => x.trim().replace(/['"]/g, '')).filter(Boolean);
 check(headTabs && mainTabs && JSON.stringify(names(headTabs[1])) === JSON.stringify(names(mainTabs[1])),
   'head 的 TABS 与主脚本的 MAIN_TABS 必须一致');
-check(names(mainTabs[1]).length === 10 && names(mainTabs[1]).includes('overview') &&
+check(names(mainTabs[1]).length === 11 && names(mainTabs[1]).includes('overview') &&
       names(mainTabs[1]).includes('media') && names(mainTabs[1]).includes('api') &&
+      names(mainTabs[1]).includes('urnetwork') &&
       !names(mainTabs[1]).includes('models'),
-  '主页面清单包含总览、媒体页、接入且不含内容入口');
+  '主页面清单包含总览、媒体页、接入、URnetwork 且不含内容入口');
 check(JSON.stringify(names(mainTabs[1])) === JSON.stringify([
-  'overview', 'accounts', 'api', 'gateway', 'analytics', 'tasks', 'agents', 'media', 'settings', 'logs'
+  'overview', 'accounts', 'api', 'gateway', 'analytics', 'tasks', 'agents', 'media', 'urnetwork', 'settings', 'logs'
 ]), '主页面清单顺序应与工作台菜单一致');
 
 // 侧栏折叠与手机抽屉的入口都在。

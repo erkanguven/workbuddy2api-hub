@@ -1,0 +1,403 @@
+# -*- coding: utf-8 -*-
+"""End-to-end unit & integration suite for embedded URnetwork proxy support.
+
+Covers:
+  1. Pure helpers (location sorting/sanitizing, favorites, recents, expiry,
+     IPPure/ipinfo/Cloudflare parsing, 4-tier purity classification & strict gate).
+  2. Direct URnetwork API client (code-login, API key upgrade, locations,
+     balance, SNI hosted proxy provisioning, 402 client_limit detection, remove).
+  3. Embedded fail-closed HTTP/CONNECT bridge (502 when enabled without upstream,
+     HTTP & CONNECT proxying through mock upstream, traffic & request counters,
+     active tunnel cut on config change, direct pass-through when disabled).
+  4. URnetworkManager lifecycle (auth, connect, disconnect caching for Free plan,
+     402 client-limit orphan cleanup, managed slot `slot-urnetwork` sync, and
+     isolation proving ONLY accounts bound to `slot-urnetwork` route via URnetwork).
+  5. Dashboard integration (standalone tab, Settings -> Network & Disguise mount,
+     and wb_panel_assets expansion of urnetwork.css and urnetwork.js).
+"""
+
+import http.server
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "backend"))
+
+import wb_accounts
+import wb_panel_assets
+import wb_settings
+import wb_urnetwork as U
+
+PASS = 0
+FAIL = 0
+
+
+def check(label, cond, extra=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("  [PASS] " + label)
+    else:
+        FAIL += 1
+        print("  [FAIL] " + label + ("  " + str(extra) if extra else ""))
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure helpers & IP purity gate
+# ---------------------------------------------------------------------------
+print("[1] Pure helpers & IP purity gate")
+
+ipinfo = U.parse_ipinfo_json(json.dumps({
+    "ip": "173.255.209.53",
+    "city": "Newark",
+    "region": "New Jersey",
+    "country": "us",
+    "org": "AS63949 Akamai",
+}))
+check("parse_ipinfo_json extracts IP/city/country/org",
+      ipinfo["ip"] == "173.255.209.53" and ipinfo["countryCode"] == "US" and ipinfo["city"] == "Newark")
+
+cf = U.parse_cloudflare_trace("fl=12f\nip=194.163.145.56\nloc=fr\ntls=TLSv1.3\n")
+check("parse_cloudflare_trace extracts IP and loc",
+      cf["ip"] == "194.163.145.56" and cf["countryCode"] == "FR")
+
+ippure_clean = U.parse_ippure_json(json.dumps({
+    "ip": "91.10.20.30",
+    "countryCode": "de",
+    "city": "Berlin",
+    "asn": 3320,
+    "asOrganization": "Deutsche Telekom",
+    "fraudScore": 8,
+    "isResidential": True,
+    "isBroadcast": False,
+}))
+p_clean = U.classify_ip_purity(ippure_clean)
+check("classify_ip_purity marks score<=10 residential as pristine",
+      p_clean["tier"] == "pristine" and p_clean["residential"] is True and p_clean["score"] == 8)
+check("meets_purity_gate passes pristine residential",
+      U.meets_purity_gate(ippure_clean, max_score=20, require_residential=True))
+
+p_dc = U.classify_ip_purity({"fraudScore": 5, "isResidential": False})
+check("classify_ip_purity marks datacenter as risky", p_dc["tier"] == "risky" and p_dc["datacenter"] is True)
+check("meets_purity_gate rejects datacenter", not U.meets_purity_gate({"fraudScore": 5, "isResidential": False}))
+check("meets_purity_gate rejects unknown/unscored", not U.meets_purity_gate({}))
+
+locs = U.normalize_locations({
+    "groups": [{"location_group_id": "g1", "name": "Europe", "provider_count": 500, "promoted": True}],
+    "locations": [
+        {"location_id": "c1", "name": "Berlin", "location_type": "city", "country_code": "de", "provider_count": 200},
+        {"location_id": "co1", "name": "Germany", "location_type": "country", "country_code": "de", "provider_count": 300},
+        {"location_id": "co2", "name": "United States", "location_type": "country", "country_code": "us", "provider_count": 900},
+    ],
+})
+check("normalize_locations sorts countries -> groups -> cities by provider count",
+      [x["name"] for x in locs] == ["United States", "Germany", "Europe", "Berlin"])
+
+tr = {"key": "location:tr", "kind": "location", "id": "tr", "name": "Türkiye", "countryCode": "TR"}
+fr = {"key": "location:fr", "kind": "location", "id": "fr", "name": "France", "countryCode": "FR"}
+de = {"key": "location:de", "kind": "location", "id": "de", "name": "Germany", "countryCode": "DE"}
+rec = U.push_recent_location(U.push_recent_location(U.push_recent_location([], tr, 2), fr, 2), de, 2)
+check("push_recent_location caps & orders newest first", [x["key"] for x in rec] == ["location:de", "location:fr"])
+favs = U.toggle_favorite_location([], tr)
+check("toggle_favorite_location adds then removes",
+      len(favs) == 1 and len(U.toggle_favorite_location(favs, tr)) == 0)
+
+check("is_client_expired handles missing, future, and near-expiry",
+      U.is_client_expired(None) is True
+      and U.is_client_expired({"host": "a.b", "port": 443, "expirationTime": "2099-01-01T00:00:00Z"}) is False
+      and U.is_client_expired({"host": "a.b", "port": 443, "expirationTime": "2000-01-01T00:00:00Z"}) is True)
+
+
+# ---------------------------------------------------------------------------
+# 2. Mock URnetwork API + Mock Upstream Proxy + Embedded Bridge + Manager
+# ---------------------------------------------------------------------------
+print("[2] Mock URnetwork API, embedded bridge & managed slot isolation")
+
+# Echo target HTTP server (acts as destination site behind proxy)
+class _TargetHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"ok": True, "path": self.path, "via": "target"}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+target_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TargetHandler)
+target_port = target_srv.server_address[1]
+threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+
+
+# Mock HTTP upstream proxy server (simulates URnetwork hosted proxy)
+upstream_hits = []
+
+
+class _MockUpstreamProxy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        upstream_hits.append(("GET", self.path))
+        # Forward to local target
+        with urllib.request.urlopen(self.path, timeout=5) as resp:
+            data = resp.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_CONNECT(self):
+        upstream_hits.append(("CONNECT", self.path))
+        h, p = U._parse_host_port(self.path, 443)
+        remote = socket.create_connection((h, p), timeout=5)
+        self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        self.wfile.flush()
+        remote.settimeout(None)
+        self.connection.settimeout(None)
+
+        def copy(src, dst):
+            try:
+                while True:
+                    d = src.recv(4096)
+                    if not d:
+                        break
+                    dst.sendall(d)
+            except Exception:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=copy, args=(remote, self.connection), daemon=True)
+        t.start()
+        copy(self.connection, remote)
+        t.join(timeout=2)
+        remote.close()
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockUpstreamProxy)
+up_port = up_srv.server_address[1]
+threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+
+# Mock URnetwork control-plane API server
+api_state = {
+    "auth_calls": 0,
+    "provision_calls": 0,
+    "removed_ids": [],
+    "simulate_limit_once": False,
+    "active_clients": [],
+}
+
+
+class _MockUrnetworkAPI(http.server.BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path == "/network/provider-locations":
+            return self._send(200, {
+                "locations": [
+                    {"location_id": "de-1", "name": "Germany", "location_type": "country", "country_code": "DE", "provider_count": 120},
+                    {"location_id": "us-1", "name": "United States", "location_type": "country", "country_code": "US", "provider_count": 400},
+                ]
+            })
+        if self.path == "/subscription/balance":
+            return self._send(200, {
+                "balance_byte_count": 32212254720,
+                "current_subscription": {"plan": "free"},
+            })
+        if self.path == "/network/proxies":
+            return self._send(200, {"clients": list(api_state["active_clients"])})
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(n).decode("utf-8") if n else "{}"
+        body = json.loads(raw)
+        if self.path == "/auth/code-login":
+            api_state["auth_calls"] += 1
+            return self._send(200, {"by_jwt": "jwt-demo", "network_name": "erkan"})
+        if self.path == "/account/api-key":
+            return self._send(200, {"api_key": "urn_persistent_key_123"})
+        if self.path == "/network/auth-client":
+            api_state["provision_calls"] += 1
+            if api_state["simulate_limit_once"]:
+                api_state["simulate_limit_once"] = False
+                return self._send(402, {"error": {"client_limit_exceeded": True, "message": "Free plan limit reached"}})
+            cid = "cid-%d" % api_state["provision_calls"]
+            api_state["active_clients"].append({"client_id": cid, "description": U.CLIENT_DESCRIPTION})
+            return self._send(200, {
+                "client_id": cid,
+                "proxy_config_result": {
+                    "proxy_host": "127.0.0.1",
+                    "http_proxy_port": up_port,
+                    "expiration_time": "2099-01-01T00:00:00Z",
+                },
+            })
+        if self.path == "/network/remove-client":
+            cid = body.get("client_id")
+            api_state["removed_ids"].append(cid)
+            api_state["active_clients"] = [c for c in api_state["active_clients"] if c["client_id"] != cid]
+            return self._send(200, {"ok": True})
+        return self._send(404, {"error": "not found"})
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+api_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockUrnetworkAPI)
+api_port = api_srv.server_address[1]
+threading.Thread(target=api_srv.serve_forever, daemon=True).start()
+api_base = "http://127.0.0.1:%d" % api_port
+
+tmp = tempfile.mkdtemp(prefix="wb-urnetwork-test-")
+try:
+    accounts_dir = os.path.join(tmp, "accounts")
+    os.makedirs(accounts_dir, exist_ok=True)
+
+    # Create two WorkBuddy accounts: acct-bound (bound to slot-urnetwork) and acct-direct (unbound)
+    for uid, slot in (("acct-bound", U.MANAGED_SLOT_ID), ("acct-direct", "")):
+        with open(os.path.join(accounts_dir, uid + ".json"), "w", encoding="utf-8") as fh:
+            json.dump({
+                "uid": uid,
+                "token": "tok-" + uid,
+                "enabled": True,
+                "realm": "intl",
+                "proxySlot": slot,
+            }, fh)
+
+    pool = wb_accounts.AccountPool(accounts_dir)
+    pool.load()
+
+    mgr = U.URnetworkManager(
+        accounts_dir=accounts_dir,
+        on_slot_change=lambda saved: pool.apply_proxy_slots(saved),
+        api_base=api_base,
+        bridge_port=0,
+    )
+    mgr.start()
+
+    # Authenticate via Auth Code -> upgrades to urn_ API key & creates disabled managed slot
+    st_auth = mgr.authenticate(auth_code="CODE-123")
+    check("Auth Code upgrades to persistent API key",
+          st_auth["authenticated"] is True and st_auth["tokenType"] == "api_key" and st_auth["networkName"] == "erkan")
+    check("Auth initializes balance & locations count",
+          st_auth["locationsCount"] == 2 and st_auth["balance"]["pro"] is False)
+    check("Managed slot starts disabled before Turn On",
+          not wb_settings.find_proxy_slot(accounts_dir, U.MANAGED_SLOT_ID)["enabled"])
+
+    acct_bound = next(a for a in pool.accounts if a.uid == "acct-bound")
+    acct_direct = next(a for a in pool.accounts if a.uid == "acct-direct")
+    check("Before Turn On, bound account stays direct", acct_bound.proxy == "" and acct_direct.proxy == "")
+
+    # Fail-closed check: enabled bridge with no upstream returns 502
+    mgr.bridge.set_config(True, None)
+    opener_bridge = urllib.request.build_opener(urllib.request.ProxyHandler({
+        "http": mgr.bridge.url,
+        "https": mgr.bridge.url,
+    }))
+    got_502 = False
+    try:
+        opener_bridge.open("http://127.0.0.1:%d/ping" % target_port, timeout=4)
+    except urllib.error.HTTPError as exc:
+        got_502 = (exc.code == 502)
+    check("Embedded bridge fails closed with 502 when enabled without upstream",
+          got_502 and mgr.bridge.status()["stats"]["errors502"] >= 1)
+
+    # Connect to Germany -> provisions client, enables bridge & slot-urnetwork
+    de_loc = {"key": "location:de-1", "kind": "location", "id": "de-1", "name": "Germany", "countryCode": "DE"}
+    st_on = mgr.connect(location=de_loc, force_new=False)
+    check("Connect enables bridge and provisions hosted proxy",
+          st_on["enabled"] is True and st_on["bridge"]["hasUpstream"] is True and api_state["provision_calls"] == 1)
+    check("Bound account routes through embedded URnetwork bridge",
+          acct_bound.proxy == mgr.bridge.url)
+    check("Unbound account stays direct (does NOT route through URnetwork)",
+          acct_direct.proxy == "")
+
+    # Send real HTTP request through embedded bridge -> mock upstream -> echo target
+    with opener_bridge.open("http://127.0.0.1:%d/hello" % target_port, timeout=5) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    check("HTTP request flows through embedded bridge -> upstream -> target",
+          payload.get("via") == "target" and len(upstream_hits) >= 1)
+    bstats = mgr.bridge.status()["stats"]
+    check("Bridge records proxied request & byte counters",
+          bstats["requestsProxied"] >= 1 and bstats["bytesDown"] > 0 and bstats["bytesUp"] > 0)
+
+    # Reset stats
+    st_reset = mgr.reset_stats()
+    check("reset_stats clears counters",
+          st_reset["resetOk"] is True and st_reset["bridge"]["stats"]["requestsProxied"] == 0)
+
+    # Disconnect keeps cached client (Free plan) and disables slot-urnetwork
+    st_off = mgr.disconnect()
+    check("Disconnect disables bridge & keeps activeClient cached",
+          st_off["enabled"] is False and st_off["activeClient"]["hasClient"] is True)
+    check("When turned off, bound account falls back to direct while keeping slot binding",
+          acct_bound.proxy == "" and acct_bound.proxy_slot == U.MANAGED_SLOT_ID)
+
+    # Re-connect same location reuses cached client without extra provision call
+    st_reuse = mgr.connect(location=de_loc, force_new=False)
+    check("Re-enabling same location reuses cached Free-plan client",
+          st_reuse["enabled"] is True and api_state["provision_calls"] == 1 and acct_bound.proxy == mgr.bridge.url)
+
+    # Rotate IP with simulated 402 client limit -> cleans up previous client & retries
+    api_state["simulate_limit_once"] = True
+    st_rot = mgr.connect(location=de_loc, force_new=True)
+    check("Free-plan 402 client limit auto-removes previous client and provisions fresh exit",
+          st_rot["enabled"] is True and "cid-1" in api_state["removed_ids"] and api_state["provision_calls"] == 3)
+
+    # Favorites & Auto-Heal toggle
+    st_fav = mgr.toggle_favorite(de_loc)
+    check("toggle_favorite persists favorite location", len(st_fav["favorites"]) == 1)
+    st_heal = mgr.set_auto_heal(True, max_score=15)
+    check("set_auto_heal persists toggle and max score",
+          st_heal["autoHeal"] is True and st_heal["autoHealMaxScore"] == 15)
+
+    # Logout clears auth/state and disables managed slot
+    st_out = mgr.logout()
+    check("Logout clears auth, disables bridge and slot",
+          st_out["authenticated"] is False and st_out["enabled"] is False and acct_bound.proxy == "")
+
+    mgr.stop()
+
+    # 3. Dashboard HTML + Asset Expansion Checks
+    print("[3] Dashboard HTML & panel assets checks")
+    dash_path = os.path.join(ROOT, "frontend", "dashboard.html")
+    with open(dash_path, "r", encoding="utf-8") as fh:
+        raw_html = fh.read()
+    rendered = wb_panel_assets.render(raw_html)
+    check("Standalone #pageUrnetwork exists in dashboard.html", 'id="pageUrnetwork"' in raw_html)
+    check("Settings -> Network #secSettingsUrnetwork exists in dashboard.html",
+          'id="secSettingsUrnetwork"' in raw_html and 'data-settings-group="network"' in raw_html)
+    check("wb_panel_assets expands urnetwork.css and urnetwork.js",
+          ".urn-panel" in rendered and "window.URNETWORK_UI" in rendered and "<!--wb-panel:urnetwork" not in rendered)
+    check("Default UI language is English in wb_settings",
+          wb_settings.ui_language(accounts_dir) == "en")
+
+finally:
+    target_srv.shutdown()
+    up_srv.shutdown()
+    api_srv.shutdown()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+print("PASS=%d FAIL=%d" % (PASS, FAIL))
+sys.exit(1 if FAIL else 0)

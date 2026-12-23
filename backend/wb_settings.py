@@ -119,7 +119,7 @@ ACCOUNTS_SEPARATE_TAB_KEY = "accounts_separate_tab"
 # Instance-wide default UI language. The dashboard can override this per
 # browser with localStorage; this key is the fallback when no override exists.
 UI_LANGUAGE_KEY = "ui_language"
-UI_LANGUAGE_DEFAULT = "zh"
+UI_LANGUAGE_DEFAULT = "en"
 UI_LANGUAGE_VALUES = ("zh", "zh-Hant", "en")
 
 # Whether the gateway checks GitHub for a newer release once a day. Missing key

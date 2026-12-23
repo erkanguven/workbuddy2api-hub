@@ -19,7 +19,7 @@ check(/id="btnNavApi"[^>]*onclick="switchMainTab\('api'\)"/.test(html),
 const nextNav = html.slice(html.indexOf('<nav class="next-nav"'), html.indexOf('</nav>', html.indexOf('<nav class="next-nav"')));
 const nextNavTabs = [...nextNav.matchAll(/data-next-tab="([^"]+)"/g)].map(m => m[1]);
 check(JSON.stringify(nextNavTabs) === JSON.stringify([
-  'overview', 'accounts', 'api', 'gateway', 'analytics', 'tasks', 'media', 'agents', 'settings', 'logs'
+  'overview', 'accounts', 'api', 'gateway', 'analytics', 'tasks', 'media', 'agents', 'urnetwork', 'settings', 'logs'
 ]), '新导航应按核心运行/能力与任务/系统三组顺序排列');
 check(/data-next-tab="tasks"[\s\S]*?<span>自动化任务<\/span>/.test(nextNav),
   '侧栏任务页签应显示「自动化任务」');

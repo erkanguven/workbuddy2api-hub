@@ -1207,6 +1207,9 @@ class ManagementRoutes:
     def _handle_proxy_slots(self, path, payload):
         return wb_management_network.proxy_slots(app, self, path, payload)
 
+    def _handle_urnetwork_get(self, path, query):
+        return wb_management_network.urnetwork_get(app, self, path, query)
+
     def _handle_proxy_subbridge(self, payload):
         return wb_management_network.proxy_subbridge(app, self, payload)
 
