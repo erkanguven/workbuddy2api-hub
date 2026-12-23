@@ -482,6 +482,77 @@ try:
           cr["ok"] is True and cr["rateLimited"] is True and cr["provisionsUsed"] == 1
           and [a["action"] for a in cr["attempts"]] == ["check_current", "reprobe_existing", "new_proxy"])
 
+    # Measurement-path guard Variant A: proxy alive (ipinfo fallback -> tier=unknown) & direct IPPure down -> 0 provisions
+    mgr._create_timestamps.clear()
+    if mgr.get_status()["activeClient"] is None:
+        mgr.connect(location=de_loc, force_new=False)
+    orig_oracle = U.probe_measurement_oracle_direct
+    prov_before_ma = api_state["provision_calls"]
+    rem_before_ma = list(api_state["removed_ids"])
+    U.probe_exit_reputation_via_bridge = lambda bridge_url, timeout=12.0: {
+        "ip": "198.51.100.5", "country": "", "countryCode": "DE",
+        "city": "Frankfurt", "org": "AS3320", "fraudScore": None,
+        "isResidential": None, "purity": U.classify_ip_purity({}),
+        "latencyMs": 30, "source": "ipinfo.io",
+    }
+    U.probe_measurement_oracle_direct = lambda timeout=6.0, check_egress=True: {
+        "ippureOk": False, "egressOk": None, "error": "IPPure HTTP 503",
+    }
+    try:
+        cr_ma = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
+    finally:
+        U.probe_exit_reputation_via_bridge = orig_probe
+        U.probe_measurement_oracle_direct = orig_oracle
+    check("Measurement guard Variant A: unscored fallback + direct IPPure down aborts with 0 provisions",
+          cr_ma["ok"] is True and cr_ma["passed"] is False and cr_ma["measurementDown"] is True
+          and cr_ma["provisionsUsed"] == 0 and api_state["provision_calls"] == prov_before_ma
+          and api_state["removed_ids"] == rem_before_ma)
+
+    # Measurement-path guard Variant B1: bridge transport error + direct IPPure & Cloudflare both down -> 0 provisions
+    prov_before_mb = api_state["provision_calls"]
+    rem_before_mb = list(api_state["removed_ids"])
+    def _raise_transport(bridge_url, timeout=12.0):
+        raise RuntimeError("timed out")
+    U.probe_exit_reputation_via_bridge = _raise_transport
+    U.probe_measurement_oracle_direct = lambda timeout=6.0, check_egress=True: {
+        "ippureOk": False, "egressOk": False, "error": "network unreachable",
+    }
+    try:
+        cr_mb = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
+    finally:
+        U.probe_exit_reputation_via_bridge = orig_probe
+        U.probe_measurement_oracle_direct = orig_oracle
+    check("Measurement guard Variant B1: bridge error + direct oracle & egress down aborts with 0 provisions",
+          cr_mb["ok"] is True and cr_mb["passed"] is False and cr_mb["measurementDown"] is True
+          and cr_mb["provisionsUsed"] == 0 and api_state["provision_calls"] == prov_before_mb
+          and api_state["removed_ids"] == rem_before_mb)
+
+    # Measurement-path guard Variant B2: bridge transport error while direct oracle IS healthy -> rotates dead proxy!
+    b2_calls = [0]
+    def _dead_then_clean(bridge_url, timeout=12.0):
+        b2_calls[0] += 1
+        if b2_calls[0] == 1:
+            raise RuntimeError("Proxy bridge returned HTTP 502")
+        return {
+            "ip": "84.19.22.99", "country": "Germany", "countryCode": "DE",
+            "city": "Munich", "org": "AS3209 Vodafone", "fraudScore": 6,
+            "isResidential": True, "purity": U.classify_ip_purity({"fraudScore": 6, "isResidential": True}),
+            "latencyMs": 31, "source": "ippure",
+        }
+    U.probe_exit_reputation_via_bridge = _dead_then_clean
+    U.probe_measurement_oracle_direct = lambda timeout=6.0, check_egress=True: {
+        "ippureOk": True, "egressOk": True, "error": "",
+    }
+    try:
+        cr_b2 = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
+    finally:
+        U.probe_exit_reputation_via_bridge = orig_probe
+        U.probe_measurement_oracle_direct = orig_oracle
+    check("Measurement guard Variant B2: dead proxy + healthy direct oracle rotates cleanly to new proxy",
+          cr_b2["ok"] is True and cr_b2["passed"] is True and cr_b2["measurementDown"] is False
+          and cr_b2["provisionsUsed"] == 1
+          and [a["action"] for a in cr_b2["attempts"]] == ["check_current", "new_proxy"])
+
     # Favorites & Auto-Heal toggle
     st_fav = mgr.toggle_favorite(de_loc)
     check("toggle_favorite persists favorite location", len(st_fav["favorites"]) == 1)

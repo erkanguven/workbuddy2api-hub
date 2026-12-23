@@ -377,6 +377,8 @@
           : ('Clean residential IP found on existing proxy after ' + tried + ' checks (' + scoreTxt + ' · ' + labelTxt + ' · 0 quota used)');
       } else if (res && res.passed) {
         state.notice = 'Clean residential IP found on check ' + tried + ' (' + provTxt + ' · ' + scoreTxt + ' · ' + labelTxt + ')';
+      } else if (res && res.measurementDown) {
+        state.error = res.measurementError || ('Measurement service unavailable (' + provTxt + '); stopped rotating to preserve active proxy & quota.');
       } else if (res && res.rateLimited) {
         state.notice = 'Checked ' + tried + ' exit(s) (' + provTxt + ') before hitting URnetwork create rate limit (Free: 5/min — wait ~60s); kept active exit: ' + scoreTxt + ' · ' + labelTxt;
       } else {
