@@ -781,58 +781,6 @@ def probe_exit_reputation_via_bridge(bridge_url, timeout=12.0):
     return basic
 
 
-def _direct_https_get(host, path, accept="application/json", timeout=6.0):
-    conn = http.client.HTTPSConnection(host, 443, timeout=timeout)
-    try:
-        conn.request("GET", path, headers={
-            "Host": host,
-            "Accept": accept,
-            "User-Agent": "wb-urnetwork-proxy/0.1.0",
-            "Connection": "close",
-        })
-        resp = conn.getresponse()
-        body = resp.read(256 * 1024).decode("utf-8", "replace").strip()
-        if resp.status < 200 or resp.status >= 300:
-            raise RuntimeError("%s returned HTTP %s" % (host, resp.status))
-        return body
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-
-def probe_measurement_oracle_direct(timeout=6.0, check_egress=True):
-    """Verify the measurement oracle directly (bypassing the local proxy bridge).
-
-    Used before burning proxy-create quota when a Clean IP probe fails or returns
-    an unscored fallback (`tier == 'unknown'`).
-    """
-    ippure_err = ""
-    try:
-        body = _direct_https_get("my.ippure.com", "/v1/info", accept="application/json", timeout=timeout)
-        if parse_ippure_json(body):
-            return {"ippureOk": True, "egressOk": True, "error": ""}
-        ippure_err = "IPPure returned invalid JSON"
-    except Exception as exc:
-        ippure_err = str(exc)
-
-    if not check_egress:
-        return {"ippureOk": False, "egressOk": None, "error": ippure_err}
-
-    egress_err = ""
-    try:
-        trace = _direct_https_get("www.cloudflare.com", "/cdn-cgi/trace", accept="text/plain", timeout=timeout)
-        if parse_cloudflare_trace(trace):
-            return {"ippureOk": False, "egressOk": True, "error": ippure_err}
-        egress_err = "Cloudflare trace returned invalid response"
-    except Exception as exc:
-        egress_err = str(exc)
-
-    combined = "; ".join(p for p in (ippure_err, egress_err) if p)
-    return {"ippureOk": False, "egressOk": False, "error": combined}
-
-
 # ---------------------------------------------------------------------------
 # Embedded Local Fail-Closed HTTP/CONNECT Proxy Bridge
 # ---------------------------------------------------------------------------
@@ -1851,7 +1799,6 @@ class URnetworkManager:
         max_attempts=6,
         require_residential=True,
         skip_current=False,
-        reuse_probes=2,
     ):
         if isinstance(max_score, (int, float)) and not isinstance(max_score, bool):
             score_limit = max(5, min(50, int(round(max_score))))
@@ -1865,7 +1812,6 @@ class URnetworkManager:
         else:
             attempts_limit = default_attempts
         req_res = bool(require_residential)
-        reuse_limit = max(0, min(3, int(reuse_probes))) if isinstance(reuse_probes, int) else 2
 
         bridge_url = self._ensure_bridge_started()
         attempts = []
@@ -1874,8 +1820,6 @@ class URnetworkManager:
         passed = False
         rate_limited = False
         rate_limit_error = ""
-        measurement_down = False
-        measurement_error = ""
         provisions_used = 0
 
         def _probe_once(action_name):
@@ -1903,38 +1847,9 @@ class URnetworkManager:
             if probe_err:
                 entry["error"] = probe_err
             attempts.append(entry)
-            return rep, ok_gate, probe_err
+            return rep, ok_gate
 
-        def _is_measurement_failure(rep, probe_err):
-            if probe_err:
-                return True
-            if rep is not None and ((rep.get("purity") or {}).get("tier") == "unknown"):
-                return True
-            return False
-
-        def _check_oracle_down(rep, probe_err):
-            """Verify direct measurement path before burning proxy-create quota."""
-            if rep is not None and not probe_err and ((rep.get("purity") or {}).get("tier") == "unknown"):
-                oracle = probe_measurement_oracle_direct(timeout=6.0, check_egress=False)
-                if not oracle.get("ippureOk"):
-                    return True, (
-                        "Measurement oracle (IPPure) is unreachable (%s); kept active proxy without rotating."
-                        % (oracle.get("error") or "no score")
-                    )
-                return False, ""
-            if probe_err:
-                oracle = probe_measurement_oracle_direct(timeout=6.0, check_egress=True)
-                if not oracle.get("ippureOk") and not oracle.get("egressOk"):
-                    return True, (
-                        "Measurement path is unreachable directly (IPPure & Cloudflare failed: %s); "
-                        "kept active proxy without rotating." % (oracle.get("error") or probe_err)
-                    )
-                return False, ""
-            return False, ""
-
-        # Stage 1 & 2 (0 create quota): if a live proxy already exists for target_location,
-        # check it first and (if alive but dirty) re-probe over a fresh connection before
-        # deleting/recreating the hosted proxy on URnetwork.
+        # Check the existing live proxy for target_location first (0 create quota).
         can_probe_current = (
             not bool(skip_current)
             and same_location(self._state.get("location"), target_location)
@@ -1947,41 +1862,14 @@ class URnetworkManager:
                 self._save_state()
                 last_bridge = self._push_state_to_bridge()
                 self._sync_managed_slot(create_if_missing=True)
-            rep0, ok0, err0 = _probe_once("check_current")
+            rep0, ok0 = _probe_once("check_current")
             if rep0:
                 last_rep = rep0
             if ok0:
                 passed = True
-            else:
-                oracle_down, oracle_reason = _check_oracle_down(rep0, err0)
-                if oracle_down:
-                    measurement_down = True
-                    measurement_error = oracle_reason
-                elif rep0 is not None and not err0 and reuse_limit > 0:
-                    # Hosted proxies spread connections across providers in the same location.
-                    # Try fresh TCP/CONNECT probes on the existing proxy first (0 create quota).
-                    # Stop early if the exit stays pinned to the exact same IP.
-                    first_ip = rep0.get("ip")
-                    for _ in range(reuse_limit):
-                        rep_r, ok_r, err_r = _probe_once("reprobe_existing")
-                        if rep_r:
-                            last_rep = rep_r
-                        if ok_r:
-                            passed = True
-                            break
-                        if _is_measurement_failure(rep_r, err_r):
-                            o_down, o_reason = _check_oracle_down(rep_r, err_r)
-                            if o_down:
-                                measurement_down = True
-                                measurement_error = o_reason
-                            break
-                        if first_ip and rep_r.get("ip") == first_ip:
-                            break
 
-        # Stage 3: provision fresh hosted proxy exit(s) only if existing proxy did not pass
-        # and the measurement oracle itself is healthy.
-        if not passed and not measurement_down:
-            consecutive_meas_failures = 0
+        # Rotate to fresh hosted proxy exit(s) only when current exit did not pass.
+        if not passed:
             for _ in range(attempts_limit):
                 try:
                     last_bridge = self._provision_fresh_exit_locked(target_location)
@@ -1997,29 +1885,12 @@ class URnetworkManager:
                         break
                     raise
                 provisions_used += 1
-                rep_n, ok_n, err_n = _probe_once("new_proxy")
+                rep_n, ok_n = _probe_once("new_proxy")
                 if rep_n:
                     last_rep = rep_n
                 if ok_n:
                     passed = True
                     break
-                if _is_measurement_failure(rep_n, err_n):
-                    consecutive_meas_failures += 1
-                    o_down, o_reason = _check_oracle_down(rep_n, err_n)
-                    if o_down:
-                        measurement_down = True
-                        measurement_error = o_reason
-                        break
-                    if consecutive_meas_failures >= 2:
-                        measurement_down = True
-                        measurement_error = (
-                            "Measurement probes failed on %d consecutive exits (%s); "
-                            "stopped rotating to preserve quota."
-                            % (consecutive_meas_failures, err_n or "unscored")
-                        )
-                        break
-                else:
-                    consecutive_meas_failures = 0
 
         self._state["lastCleanRun"] = {
             "at": _now_iso(),
@@ -2027,7 +1898,6 @@ class URnetworkManager:
             "maxScore": score_limit,
             "passed": passed,
             "rateLimited": rate_limited,
-            "measurementDown": measurement_down,
             "provisionsUsed": provisions_used,
             "attempts": attempts,
         }
@@ -2041,7 +1911,6 @@ class URnetworkManager:
             "ok": True,
             "passed": passed,
             "rateLimited": rate_limited,
-            "measurementDown": measurement_down,
             "provisionsUsed": provisions_used,
             "maxScore": score_limit,
             "requireResidential": req_res,
@@ -2051,8 +1920,6 @@ class URnetworkManager:
         }
         if rate_limit_error:
             res["rateLimitError"] = rate_limit_error
-        if measurement_error:
-            res["measurementError"] = measurement_error
         return res
 
     def clean_rotate(self, location=None, max_score=None, max_attempts=6, require_residential=True):

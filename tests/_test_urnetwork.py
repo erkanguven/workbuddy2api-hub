@@ -407,11 +407,11 @@ try:
           and mgr.get_status()["enabled"] is True
           and mgr.get_status()["activeClient"] is not None)
 
-    # Simulate window expiry (>65s), then test 3-stage smarter Clean IP
+    # Simulate window expiry (>65s), then test Clean IP: check current first (0 quota), rotate only if needed
     mgr._create_timestamps.clear()
     orig_probe = U.probe_exit_reputation_via_bridge
 
-    # Stage 1: current exit is already clean residential -> 0 proxy provisions, 0 deletions
+    # Clean current exit -> 0 proxy provisions, 0 deletions
     prov_before_s1 = api_state["provision_calls"]
     rem_before_s1 = list(api_state["removed_ids"])
     U.probe_exit_reputation_via_bridge = lambda bridge_url, timeout=12.0: {
@@ -424,47 +424,17 @@ try:
         cr_s1 = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
     finally:
         U.probe_exit_reputation_via_bridge = orig_probe
-    check("Smarter Clean IP Stage 1: passes immediately on clean current exit with 0 provisions",
+    check("Clean IP passes immediately on clean current exit with 0 provisions",
           cr_s1["ok"] is True and cr_s1["passed"] is True and cr_s1["provisionsUsed"] == 0
           and len(cr_s1["attempts"]) == 1 and cr_s1["attempts"][0]["action"] == "check_current"
           and api_state["provision_calls"] == prov_before_s1
           and api_state["removed_ids"] == rem_before_s1)
 
-    # Stage 2: current exit dirty, fresh connection re-probe on existing proxy returns clean residential -> 0 provisions
-    prov_before_s2 = api_state["provision_calls"]
-    rem_before_s2 = list(api_state["removed_ids"])
-    s2_calls = [0]
-    def _s2_probe(bridge_url, timeout=12.0):
-        s2_calls[0] += 1
-        if s2_calls[0] == 1:
-            return {
-                "ip": "2.58.84.163", "country": "Italy", "countryCode": "IT",
-                "city": "Milan", "org": "AS12345 Host", "fraudScore": 50,
-                "isResidential": False, "purity": U.classify_ip_purity({"fraudScore": 50, "isResidential": False}),
-                "latencyMs": 40, "source": "ippure",
-            }
-        return {
-            "ip": "84.19.22.10", "country": "Germany", "countryCode": "DE",
-            "city": "Munich", "org": "AS3209 Vodafone", "fraudScore": 8,
-            "isResidential": True, "purity": U.classify_ip_purity({"fraudScore": 8, "isResidential": True}),
-            "latencyMs": 33, "source": "ippure",
-        }
-    U.probe_exit_reputation_via_bridge = _s2_probe
-    try:
-        cr_s2 = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
-    finally:
-        U.probe_exit_reputation_via_bridge = orig_probe
-    check("Smarter Clean IP Stage 2: re-probes existing proxy and passes with 0 provisions",
-          cr_s2["ok"] is True and cr_s2["passed"] is True and cr_s2["provisionsUsed"] == 0
-          and [a["action"] for a in cr_s2["attempts"]] == ["check_current", "reprobe_existing"]
-          and api_state["provision_calls"] == prov_before_s2
-          and api_state["removed_ids"] == rem_before_s2)
-
-    # Stage 3: sticky dirty IP exits Stage 2 early (1 re-probe), provisions new proxy, handles server rate limit gracefully
+    # Dirty current exit -> rotates to new proxy and stops gracefully on server rate limit
     probe_calls = [0]
     def _fake_probe(bridge_url, timeout=12.0):
         probe_calls[0] += 1
-        if probe_calls[0] >= 3:
+        if probe_calls[0] >= 2:
             api_state["simulate_rate_limit"] = True
         return {
             "ip": "2.58.84.163", "country": "Italy", "countryCode": "IT",
@@ -478,80 +448,9 @@ try:
     finally:
         U.probe_exit_reputation_via_bridge = orig_probe
         api_state["simulate_rate_limit"] = False
-    check("Smarter Clean IP Stage 3: exits sticky Stage 2 early, provisions new proxy, and stops gracefully on rate limit",
+    check("Clean IP rotates on dirty current exit and stops gracefully on rate limit without 502",
           cr["ok"] is True and cr["rateLimited"] is True and cr["provisionsUsed"] == 1
-          and [a["action"] for a in cr["attempts"]] == ["check_current", "reprobe_existing", "new_proxy"])
-
-    # Measurement-path guard Variant A: proxy alive (ipinfo fallback -> tier=unknown) & direct IPPure down -> 0 provisions
-    mgr._create_timestamps.clear()
-    if mgr.get_status()["activeClient"] is None:
-        mgr.connect(location=de_loc, force_new=False)
-    orig_oracle = U.probe_measurement_oracle_direct
-    prov_before_ma = api_state["provision_calls"]
-    rem_before_ma = list(api_state["removed_ids"])
-    U.probe_exit_reputation_via_bridge = lambda bridge_url, timeout=12.0: {
-        "ip": "198.51.100.5", "country": "", "countryCode": "DE",
-        "city": "Frankfurt", "org": "AS3320", "fraudScore": None,
-        "isResidential": None, "purity": U.classify_ip_purity({}),
-        "latencyMs": 30, "source": "ipinfo.io",
-    }
-    U.probe_measurement_oracle_direct = lambda timeout=6.0, check_egress=True: {
-        "ippureOk": False, "egressOk": None, "error": "IPPure HTTP 503",
-    }
-    try:
-        cr_ma = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
-    finally:
-        U.probe_exit_reputation_via_bridge = orig_probe
-        U.probe_measurement_oracle_direct = orig_oracle
-    check("Measurement guard Variant A: unscored fallback + direct IPPure down aborts with 0 provisions",
-          cr_ma["ok"] is True and cr_ma["passed"] is False and cr_ma["measurementDown"] is True
-          and cr_ma["provisionsUsed"] == 0 and api_state["provision_calls"] == prov_before_ma
-          and api_state["removed_ids"] == rem_before_ma)
-
-    # Measurement-path guard Variant B1: bridge transport error + direct IPPure & Cloudflare both down -> 0 provisions
-    prov_before_mb = api_state["provision_calls"]
-    rem_before_mb = list(api_state["removed_ids"])
-    def _raise_transport(bridge_url, timeout=12.0):
-        raise RuntimeError("timed out")
-    U.probe_exit_reputation_via_bridge = _raise_transport
-    U.probe_measurement_oracle_direct = lambda timeout=6.0, check_egress=True: {
-        "ippureOk": False, "egressOk": False, "error": "network unreachable",
-    }
-    try:
-        cr_mb = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
-    finally:
-        U.probe_exit_reputation_via_bridge = orig_probe
-        U.probe_measurement_oracle_direct = orig_oracle
-    check("Measurement guard Variant B1: bridge error + direct oracle & egress down aborts with 0 provisions",
-          cr_mb["ok"] is True and cr_mb["passed"] is False and cr_mb["measurementDown"] is True
-          and cr_mb["provisionsUsed"] == 0 and api_state["provision_calls"] == prov_before_mb
-          and api_state["removed_ids"] == rem_before_mb)
-
-    # Measurement-path guard Variant B2: bridge transport error while direct oracle IS healthy -> rotates dead proxy!
-    b2_calls = [0]
-    def _dead_then_clean(bridge_url, timeout=12.0):
-        b2_calls[0] += 1
-        if b2_calls[0] == 1:
-            raise RuntimeError("Proxy bridge returned HTTP 502")
-        return {
-            "ip": "84.19.22.99", "country": "Germany", "countryCode": "DE",
-            "city": "Munich", "org": "AS3209 Vodafone", "fraudScore": 6,
-            "isResidential": True, "purity": U.classify_ip_purity({"fraudScore": 6, "isResidential": True}),
-            "latencyMs": 31, "source": "ippure",
-        }
-    U.probe_exit_reputation_via_bridge = _dead_then_clean
-    U.probe_measurement_oracle_direct = lambda timeout=6.0, check_egress=True: {
-        "ippureOk": True, "egressOk": True, "error": "",
-    }
-    try:
-        cr_b2 = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
-    finally:
-        U.probe_exit_reputation_via_bridge = orig_probe
-        U.probe_measurement_oracle_direct = orig_oracle
-    check("Measurement guard Variant B2: dead proxy + healthy direct oracle rotates cleanly to new proxy",
-          cr_b2["ok"] is True and cr_b2["passed"] is True and cr_b2["measurementDown"] is False
-          and cr_b2["provisionsUsed"] == 1
-          and [a["action"] for a in cr_b2["attempts"]] == ["check_current", "new_proxy"])
+          and [a["action"] for a in cr["attempts"]] == ["check_current", "new_proxy"])
 
     # Favorites & Auto-Heal toggle
     st_fav = mgr.toggle_favorite(de_loc)
