@@ -407,13 +407,64 @@ try:
           and mgr.get_status()["enabled"] is True
           and mgr.get_status()["activeClient"] is not None)
 
-    # Simulate window expiry (>65s), then test clean_rotate stopping gracefully on server-side rate limit
+    # Simulate window expiry (>65s), then test 3-stage smarter Clean IP
     mgr._create_timestamps.clear()
     orig_probe = U.probe_exit_reputation_via_bridge
+
+    # Stage 1: current exit is already clean residential -> 0 proxy provisions, 0 deletions
+    prov_before_s1 = api_state["provision_calls"]
+    rem_before_s1 = list(api_state["removed_ids"])
+    U.probe_exit_reputation_via_bridge = lambda bridge_url, timeout=12.0: {
+        "ip": "79.12.34.56", "country": "Germany", "countryCode": "DE",
+        "city": "Berlin", "org": "AS3320 Telekom", "fraudScore": 5,
+        "isResidential": True, "purity": U.classify_ip_purity({"fraudScore": 5, "isResidential": True}),
+        "latencyMs": 28, "source": "ippure",
+    }
+    try:
+        cr_s1 = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
+    finally:
+        U.probe_exit_reputation_via_bridge = orig_probe
+    check("Smarter Clean IP Stage 1: passes immediately on clean current exit with 0 provisions",
+          cr_s1["ok"] is True and cr_s1["passed"] is True and cr_s1["provisionsUsed"] == 0
+          and len(cr_s1["attempts"]) == 1 and cr_s1["attempts"][0]["action"] == "check_current"
+          and api_state["provision_calls"] == prov_before_s1
+          and api_state["removed_ids"] == rem_before_s1)
+
+    # Stage 2: current exit dirty, fresh connection re-probe on existing proxy returns clean residential -> 0 provisions
+    prov_before_s2 = api_state["provision_calls"]
+    rem_before_s2 = list(api_state["removed_ids"])
+    s2_calls = [0]
+    def _s2_probe(bridge_url, timeout=12.0):
+        s2_calls[0] += 1
+        if s2_calls[0] == 1:
+            return {
+                "ip": "2.58.84.163", "country": "Italy", "countryCode": "IT",
+                "city": "Milan", "org": "AS12345 Host", "fraudScore": 50,
+                "isResidential": False, "purity": U.classify_ip_purity({"fraudScore": 50, "isResidential": False}),
+                "latencyMs": 40, "source": "ippure",
+            }
+        return {
+            "ip": "84.19.22.10", "country": "Germany", "countryCode": "DE",
+            "city": "Munich", "org": "AS3209 Vodafone", "fraudScore": 8,
+            "isResidential": True, "purity": U.classify_ip_purity({"fraudScore": 8, "isResidential": True}),
+            "latencyMs": 33, "source": "ippure",
+        }
+    U.probe_exit_reputation_via_bridge = _s2_probe
+    try:
+        cr_s2 = mgr.clean_rotate(location=de_loc, max_score=20, max_attempts=3)
+    finally:
+        U.probe_exit_reputation_via_bridge = orig_probe
+    check("Smarter Clean IP Stage 2: re-probes existing proxy and passes with 0 provisions",
+          cr_s2["ok"] is True and cr_s2["passed"] is True and cr_s2["provisionsUsed"] == 0
+          and [a["action"] for a in cr_s2["attempts"]] == ["check_current", "reprobe_existing"]
+          and api_state["provision_calls"] == prov_before_s2
+          and api_state["removed_ids"] == rem_before_s2)
+
+    # Stage 3: sticky dirty IP exits Stage 2 early (1 re-probe), provisions new proxy, handles server rate limit gracefully
     probe_calls = [0]
     def _fake_probe(bridge_url, timeout=12.0):
         probe_calls[0] += 1
-        if probe_calls[0] >= 1:
+        if probe_calls[0] >= 3:
             api_state["simulate_rate_limit"] = True
         return {
             "ip": "2.58.84.163", "country": "Italy", "countryCode": "IT",
@@ -427,8 +478,9 @@ try:
     finally:
         U.probe_exit_reputation_via_bridge = orig_probe
         api_state["simulate_rate_limit"] = False
-    check("clean_rotate handles rate limit gracefully without crashing with 502",
-          cr["ok"] is True and cr["rateLimited"] is True and len(cr["attempts"]) == 1)
+    check("Smarter Clean IP Stage 3: exits sticky Stage 2 early, provisions new proxy, and stops gracefully on rate limit",
+          cr["ok"] is True and cr["rateLimited"] is True and cr["provisionsUsed"] == 1
+          and [a["action"] for a in cr["attempts"]] == ["check_current", "reprobe_existing", "new_proxy"])
 
     # Favorites & Auto-Heal toggle
     st_fav = mgr.toggle_favorite(de_loc)

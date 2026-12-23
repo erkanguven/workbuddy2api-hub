@@ -366,15 +366,21 @@
         state.showCleanLog = true;
       }
       var tried = (res && Array.isArray(res.attempts)) ? res.attempts.length : 1;
+      var provUsed = (res && typeof res.provisionsUsed === 'number') ? res.provisionsUsed : tried;
+      var provTxt = provUsed === 0 ? '0 proxy rotations' : (provUsed + ' new ' + (provUsed === 1 ? 'proxy' : 'proxies'));
       var p = res && res.exitIp && res.exitIp.purity;
       var scoreTxt = (p && p.score !== null && p.score !== undefined) ? ('Risk ' + p.score + '/100') : 'Risk N/A';
       var labelTxt = (p && p.label) || 'Unknown';
-      if (res && res.passed) {
-        state.notice = 'Clean residential IP found on attempt ' + tried + ' (' + scoreTxt + ' · ' + labelTxt + ')';
+      if (res && res.passed && provUsed === 0) {
+        state.notice = tried === 1
+          ? ('Current exit is already clean residential (' + scoreTxt + ' · ' + labelTxt + ' · 0 quota used)')
+          : ('Clean residential IP found on existing proxy after ' + tried + ' checks (' + scoreTxt + ' · ' + labelTxt + ' · 0 quota used)');
+      } else if (res && res.passed) {
+        state.notice = 'Clean residential IP found on check ' + tried + ' (' + provTxt + ' · ' + scoreTxt + ' · ' + labelTxt + ')';
       } else if (res && res.rateLimited) {
-        state.notice = 'Checked ' + tried + ' exit(s) before hitting URnetwork create rate limit (Free: 5/min — wait ~60s); kept active exit: ' + scoreTxt + ' · ' + labelTxt;
+        state.notice = 'Checked ' + tried + ' exit(s) (' + provTxt + ') before hitting URnetwork create rate limit (Free: 5/min — wait ~60s); kept active exit: ' + scoreTxt + ' · ' + labelTxt;
       } else {
-        state.notice = 'Checked ' + tried + ' exits without hitting Risk <=' + ((res && res.maxScore) || 20) + '/100; active exit: ' + scoreTxt + ' · ' + labelTxt;
+        state.notice = 'Checked ' + tried + ' exit(s) (' + provTxt + ') without hitting Risk <=' + ((res && res.maxScore) || 20) + '/100; active exit: ' + scoreTxt + ' · ' + labelTxt;
       }
       updateSidebarDots();
       syncUptimeTick();
@@ -627,7 +633,7 @@
     var actionBtns = [];
     if (st && st.authenticated) {
       if (isEnabled) {
-        actionBtns.push('<button type="button" class="urn-btn primary" data-urn-act="clean"' + dis + ' title="Screen up to 6 exits for a clean residential IP (IPPure score <= ' + esc((st.autoHealMaxScore || 20)) + ')">' + (busy === 'clean' ? 'Screening…' : 'Clean IP') + '</button>');
+        actionBtns.push('<button type="button" class="urn-btn primary" data-urn-act="clean"' + dis + ' title="Checks current exit first, re-probes existing proxy, then rotates only if needed (IPPure score <= ' + esc((st.autoHealMaxScore || 20)) + ')">' + (busy === 'clean' ? 'Screening…' : 'Clean IP') + '</button>');
         actionBtns.push('<button type="button" class="urn-btn" data-urn-act="rotate"' + dis + ' title="Get a new exit IP in the current location">' + (busy === 'rotate' ? 'Rotating…' : 'Rotate IP') + '</button>');
         var healTitle = (st.lastHeal && st.lastHeal.at)
           ? ('Auto-Heal: ' + (st.autoHeal ? 'ON' : 'OFF') + ' · Last heal: ' + st.lastHeal.at)
@@ -733,9 +739,13 @@
           var scoreStr = (a.score !== null && a.score !== undefined) ? ('Risk ' + a.score + '/100') : (a.error ? 'Error' : 'Unscored');
           var scoreColor = a.passed ? '#16a34a' : (a.tier === 'usable' ? '#ca8a04' : '#ea580c');
           var resStr = a.residential === true ? 'Residential' : (a.residential === false ? 'Datacenter' : 'Unknown');
+          var actTag = a.action === 'check_current'
+            ? 'Current'
+            : (a.action === 'reprobe_existing' ? 'Re-probe' : (a.action === 'new_proxy' ? 'New proxy' : ''));
           html.push(
             '<div class="urn-clean-row' + (a.passed ? ' passed' : '') + '">'
             + '<span style="font-weight:600;min-width:24px;color:var(--dim)">#' + esc(a.attempt) + '</span>'
+            + (actTag ? ('<span class="urn-legend-pill" style="background:rgba(128,128,128,0.14);color:var(--dim)">' + esc(actTag) + '</span>') : '')
             + '<span class="mono" style="min-width:112px">' + esc(a.ip || 'probe failed') + '</span>'
             + '<span style="font-weight:600;min-width:92px;color:' + scoreColor + '">' + esc(scoreStr) + '</span>'
             + '<span style="color:var(--dim)">' + esc(resStr) + '</span>'

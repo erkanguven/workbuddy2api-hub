@@ -1792,7 +1792,15 @@ class URnetworkManager:
             finally:
                 self._lock_active = False
 
-    def _clean_rotate_locked(self, target_location, max_score=None, max_attempts=6, require_residential=True):
+    def _clean_rotate_locked(
+        self,
+        target_location,
+        max_score=None,
+        max_attempts=6,
+        require_residential=True,
+        skip_current=False,
+        reuse_probes=2,
+    ):
         if isinstance(max_score, (int, float)) and not isinstance(max_score, bool):
             score_limit = max(5, min(50, int(round(max_score))))
         else:
@@ -1805,6 +1813,7 @@ class URnetworkManager:
         else:
             attempts_limit = default_attempts
         req_res = bool(require_residential)
+        reuse_limit = max(0, min(3, int(reuse_probes))) if isinstance(reuse_probes, int) else 2
 
         bridge_url = self._ensure_bridge_started()
         attempts = []
@@ -1813,21 +1822,9 @@ class URnetworkManager:
         passed = False
         rate_limited = False
         rate_limit_error = ""
+        provisions_used = 0
 
-        for i in range(1, attempts_limit + 1):
-            try:
-                last_bridge = self._provision_fresh_exit_locked(target_location)
-            except URnetworkAPIError as exc:
-                if exc.rate_limit:
-                    rate_limited = True
-                    rate_limit_error = str(exc)
-                    if i == 1 and not self._state.get("activeClient"):
-                        raise
-                    break
-                if i > 1 and self._state.get("activeClient"):
-                    rate_limit_error = str(exc)
-                    break
-                raise
+        def _probe_once(action_name):
             rep = None
             probe_err = ""
             try:
@@ -1837,7 +1834,8 @@ class URnetworkManager:
             ok_gate = rep is not None and meets_purity_gate(rep, max_score=score_limit, require_residential=req_res)
             purity = (rep or {}).get("purity") or {}
             entry = {
-                "attempt": i,
+                "attempt": len(attempts) + 1,
+                "action": action_name,
                 "ip": (rep or {}).get("ip"),
                 "country": (rep or {}).get("country") or "",
                 "city": (rep or {}).get("city") or "",
@@ -1851,11 +1849,68 @@ class URnetworkManager:
             if probe_err:
                 entry["error"] = probe_err
             attempts.append(entry)
-            if rep:
-                last_rep = rep
-            if ok_gate:
+            return rep, ok_gate, probe_err
+
+        # Stage 1 & 2 (0 create quota): if a live proxy already exists for target_location,
+        # check it first and (if alive but dirty) re-probe over a fresh connection before
+        # deleting/recreating the hosted proxy on URnetwork.
+        can_probe_current = (
+            not bool(skip_current)
+            and same_location(self._state.get("location"), target_location)
+            and isinstance(self._state.get("activeClient"), dict)
+            and not is_client_expired(self._state.get("activeClient"))
+        )
+        if can_probe_current:
+            if not self._state.get("enabled"):
+                self._state["enabled"] = True
+                self._save_state()
+                last_bridge = self._push_state_to_bridge()
+                self._sync_managed_slot(create_if_missing=True)
+            rep0, ok0, err0 = _probe_once("check_current")
+            if rep0:
+                last_rep = rep0
+            if ok0:
                 passed = True
-                break
+            elif rep0 is not None and not err0 and reuse_limit > 0:
+                # Hosted proxies spread connections across providers in the same location.
+                # Try fresh TCP/CONNECT probes on the existing proxy first (0 create quota).
+                # Stop early if the exit stays pinned to the exact same IP.
+                first_ip = rep0.get("ip")
+                for _ in range(reuse_limit):
+                    rep_r, ok_r, err_r = _probe_once("reprobe_existing")
+                    if rep_r:
+                        last_rep = rep_r
+                    if ok_r:
+                        passed = True
+                        break
+                    if err_r or rep_r is None:
+                        break
+                    if first_ip and rep_r.get("ip") == first_ip:
+                        break
+
+        # Stage 3: provision fresh hosted proxy exit(s) only if existing proxy did not pass.
+        if not passed:
+            for _ in range(attempts_limit):
+                try:
+                    last_bridge = self._provision_fresh_exit_locked(target_location)
+                except URnetworkAPIError as exc:
+                    if exc.rate_limit:
+                        rate_limited = True
+                        rate_limit_error = str(exc)
+                        if not attempts and not self._state.get("activeClient"):
+                            raise
+                        break
+                    if attempts and self._state.get("activeClient"):
+                        rate_limit_error = str(exc)
+                        break
+                    raise
+                provisions_used += 1
+                rep_n, ok_n, _ = _probe_once("new_proxy")
+                if rep_n:
+                    last_rep = rep_n
+                if ok_n:
+                    passed = True
+                    break
 
         self._state["lastCleanRun"] = {
             "at": _now_iso(),
@@ -1863,6 +1918,7 @@ class URnetworkManager:
             "maxScore": score_limit,
             "passed": passed,
             "rateLimited": rate_limited,
+            "provisionsUsed": provisions_used,
             "attempts": attempts,
         }
         if last_rep:
@@ -1875,6 +1931,7 @@ class URnetworkManager:
             "ok": True,
             "passed": passed,
             "rateLimited": rate_limited,
+            "provisionsUsed": provisions_used,
             "maxScore": score_limit,
             "requireResidential": req_res,
             "attempts": attempts,
@@ -1987,6 +2044,7 @@ class URnetworkManager:
                                 max_score=self._state.get("autoHealMaxScore") or 20,
                                 max_attempts=3,
                                 require_residential=True,
+                                skip_current=True,
                             )
                             exit_ip = outcome.get("exitIp") or {}
                             purity = exit_ip.get("purity") or {}
