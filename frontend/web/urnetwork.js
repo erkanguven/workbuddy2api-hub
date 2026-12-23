@@ -426,8 +426,11 @@
     var icon = icons[tier] || '?';
     var typeText = purity.datacenter ? 'Datacenter' : (purity.residential === true ? 'Residential' : 'IP');
     var scoreText = (purity.score !== null && purity.score !== undefined) ? ('Risk ' + purity.score + '/100') : 'Unscored';
+    var labelText = purity.label || 'Unknown';
+    var parts = [typeText, scoreText];
+    if (labelText.toLowerCase() !== typeText.toLowerCase()) parts.push(labelText);
     return '<span class="urn-purity-badge tier-' + esc(tier) + '" title="IPPure Fraud Risk (lower is cleaner): 0–10 Pristine · 11–20 Clean · 21–35 Usable · >35 or Datacenter Risky">'
-      + esc(icon + ' ' + typeText + ' · ' + scoreText + ' · ' + (purity.label || 'Unknown'))
+      + esc(icon + ' ' + parts.join(' · '))
       + '</span>';
   }
 
@@ -721,11 +724,11 @@
       var attempts = (activeCleanLog && Array.isArray(activeCleanLog.attempts)) ? activeCleanLog.attempts : [];
       html.push(
         '<div class="urn-legend-row">'
-        + '<span>IPPure Fraud Risk (lower = cleaner): '
-        + '<span class="urn-legend-pill" style="color:#15803d;background:rgba(134,239,172,0.28)">✓ 0–10 Pristine</span> · '
-        + '<span class="urn-legend-pill" style="color:#15803d;background:rgba(187,247,208,0.32)">✓ 11–20 Clean</span> · '
-        + '<span class="urn-legend-pill" style="color:#a16207;background:rgba(254,240,138,0.32)">~ 21–35 Usable</span> · '
-        + '<span class="urn-legend-pill" style="color:#c2410c;background:rgba(254,215,170,0.35)">⚠ 36+ / Datacenter Risky</span></span>'
+        + '<span class="urn-legend-items"><span>IPPure Fraud Risk (lower = cleaner):</span>'
+        + '<span class="urn-legend-pill tier-pristine">✓ 0–10 Pristine</span>'
+        + '<span class="urn-legend-pill tier-clean">✓ 11–20 Clean</span>'
+        + '<span class="urn-legend-pill tier-usable">~ 21–35 Usable</span>'
+        + '<span class="urn-legend-pill tier-risky">⚠ 36+ / Datacenter Risky</span></span>'
         + (attempts.length ? ('<button type="button" class="urn-clean-log-toggle" data-urn-act="toggle-clean-log">' + (state.showCleanLog ? '▾' : '▸') + ' Screening log (' + attempts.length + ')</button>') : '')
         + '</div>'
       );
@@ -735,7 +738,7 @@
         for (var k = 0; k < attempts.length; k++) {
           var a = attempts[k];
           var scoreStr = (a.score !== null && a.score !== undefined) ? ('Risk ' + a.score + '/100') : (a.error ? 'Error' : 'Unscored');
-          var scoreColor = a.passed ? '#16a34a' : (a.tier === 'usable' ? '#ca8a04' : '#ea580c');
+          var scoreCls = a.passed ? 'urn-score-pass' : (a.tier === 'usable' ? 'urn-score-usable' : 'urn-score-risky');
           var resStr = a.residential === true ? 'Residential' : (a.residential === false ? 'Datacenter' : 'Unknown');
           var actTag = a.action === 'check_current'
             ? 'Current'
@@ -743,13 +746,13 @@
           html.push(
             '<div class="urn-clean-row' + (a.passed ? ' passed' : '') + '">'
             + '<span style="font-weight:600;min-width:24px;color:var(--dim)">#' + esc(a.attempt) + '</span>'
-            + (actTag ? ('<span class="urn-legend-pill" style="background:rgba(128,128,128,0.14);color:var(--dim)">' + esc(actTag) + '</span>') : '')
+            + (actTag ? ('<span class="urn-legend-pill tag-meta">' + esc(actTag) + '</span>') : '')
             + '<span class="mono" style="min-width:112px">' + esc(a.ip || 'probe failed') + '</span>'
-            + '<span style="font-weight:600;min-width:92px;color:' + scoreColor + '">' + esc(scoreStr) + '</span>'
+            + '<span class="' + scoreCls + '" style="min-width:92px">' + esc(scoreStr) + '</span>'
             + '<span style="color:var(--dim)">' + esc(resStr) + '</span>'
             + (a.org ? ('<span style="color:var(--dim);flex:1 1 120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(a.org) + '">' + esc(a.org) + '</span>') : '')
             + (a.latencyMs !== null && a.latencyMs !== undefined ? ('<span style="color:var(--dim)">' + esc(a.latencyMs) + ' ms</span>') : '')
-            + '<span style="margin-left:auto;font-weight:600;color:' + (a.passed ? '#16a34a' : '#ea580c') + '">' + (a.passed ? '✓ Selected' : '⚠ Skipped') + '</span>'
+            + '<span class="' + (a.passed ? 'urn-score-pass' : 'urn-score-risky') + '" style="margin-left:auto">' + (a.passed ? '✓ Selected' : '⚠ Skipped') + '</span>'
             + '</div>'
           );
         }
